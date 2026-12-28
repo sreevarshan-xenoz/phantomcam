@@ -30,7 +30,11 @@ is supported yet: nothing has been seen in Discord on either OS.
 - [x] Person mask computed from the same frame it is applied to
 - [x] Empty-room calibration: median of 15 frames, refuses people and motion
 - [x] Visible, hidden, blank and reset, from the window or the keyboard
-- [x] Hidden video never strays from the room picture by more than 10% per channel, whatever the mask says (tested on a GPU with a mask that misses the person, a failing model, a wrong-frame mask, and a camera lost and reconnected)
+- [x] Strict hiding by default: the output is the stored room, byte for byte
+- [x] Optional live background, not private: never more than 10% per channel away from the room, whatever the mask says
+- [x] No visible picture is sent from the moment of hiding or blanking: 60 switches at varying points in the frame cycle, every picture checked, with outputs from instant to slower than the camera
+- [x] Both modes tested with a model that misses the person, fails or answers for another frame, and with a camera lost and reconnected
+- [x] A slow or blocked output neither builds up old pictures nor freezes the controls or shutdown
 - [x] Brightness correction for exposure changes; warning when the room no longer matches
 - [x] Lost or stalled camera is reopened in the background, up to 10 times
 - [ ] **NOT RUN** A real person disappearing in a real room: edge quality, exposure shifts, reappearing elsewhere

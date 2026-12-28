@@ -4,9 +4,9 @@ use nokhwa::Camera;
 use nokhwa::utils::{
     ApiBackend, CameraFormat, CameraIndex, CameraInfo, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
 };
-use phantom_core::{BadFrame, Frame, Mailbox, color};
-use std::sync::Arc;
+use phantom_core::{BadFrame, Frame, Mailbox, color, join_within};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zune_jpeg::JpegDecoder;
@@ -36,6 +36,8 @@ pub enum CaptureError {
     ThreadDied,
     #[error("the camera driver is not responding")]
     Stalled,
+    #[error("the camera driver is stuck; unplug the camera or restart PhantomCam")]
+    TooManyStuck,
 }
 
 pub trait CaptureSource {
@@ -198,11 +200,44 @@ impl CaptureSource for SyntheticSource {
 /// Dropping it stops the thread and releases the device. A thread stuck inside a
 /// driver call is abandoned after a short wait, so stopping never hangs; the
 /// device is then released when the call returns or the process exits.
+/// Only a few such threads are allowed at once.
 pub struct CaptureThread {
     pub frames: Arc<Mailbox<Frame>>,
     pub description: String,
     pub size: (u32, u32),
-    thread: Option<JoinHandle<Result<(), CaptureError>>>,
+    thread: Option<Handle>,
+    stuck: &'static Stuck,
+}
+
+type Handle = JoinHandle<Result<(), CaptureError>>;
+
+/// Capture threads that did not stop when asked.
+struct Stuck(Mutex<Vec<Handle>>);
+
+static STUCK: Stuck = Stuck(Mutex::new(Vec::new()));
+const MAX_STUCK: usize = 3;
+
+impl Stuck {
+    fn count(&self) -> usize {
+        let mut threads = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        threads.retain(|t| !t.is_finished());
+        threads.len()
+    }
+
+    fn join(&self, thread: Handle) -> Result<(), CaptureError> {
+        match join_within(thread, STOP_TIMEOUT) {
+            Ok(result) => result.unwrap_or(Err(CaptureError::ThreadDied)),
+            Err(thread) => {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).push(thread);
+                Err(CaptureError::Stalled)
+            }
+        }
+    }
+}
+
+/// How many capture threads are stuck in a driver, each possibly holding a camera open.
+pub fn stuck_threads() -> usize {
+    STUCK.count()
 }
 
 impl CaptureThread {
@@ -210,6 +245,16 @@ impl CaptureThread {
     pub fn start<S: CaptureSource>(
         open: impl FnOnce() -> Result<S, CaptureError> + Send + 'static,
     ) -> Result<Self, CaptureError> {
+        Self::start_in(&STUCK, open)
+    }
+
+    fn start_in<S: CaptureSource>(
+        stuck: &'static Stuck,
+        open: impl FnOnce() -> Result<S, CaptureError> + Send + 'static,
+    ) -> Result<Self, CaptureError> {
+        if stuck.count() >= MAX_STUCK {
+            return Err(CaptureError::TooManyStuck);
+        }
         let frames = Arc::new(Mailbox::default());
         let out = frames.clone();
         let (tx, rx) = mpsc::channel();
@@ -242,41 +287,34 @@ impl CaptureThread {
                 description,
                 size,
                 thread: Some(thread),
+                stuck,
             }),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 frames.close();
+                stuck.0.lock().unwrap_or_else(|e| e.into_inner()).push(thread);
                 Err(CaptureError::Stalled)
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(join(thread).err().unwrap_or(CaptureError::ThreadDied)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(stuck.join(thread).err().unwrap_or(CaptureError::ThreadDied))
+            }
         }
     }
 
     /// Stops capture and returns the error that ended it, if any.
     pub fn stop(mut self) -> Result<(), CaptureError> {
         self.frames.close();
-        self.thread.take().map_or(Ok(()), join)
+        self.thread.take().map_or(Ok(()), |thread| self.stuck.join(thread))
     }
 }
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
-fn join(thread: JoinHandle<Result<(), CaptureError>>) -> Result<(), CaptureError> {
-    let deadline = Instant::now() + STOP_TIMEOUT;
-    while !thread.is_finished() {
-        if Instant::now() > deadline {
-            return Err(CaptureError::Stalled);
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    thread.join().unwrap_or(Err(CaptureError::ThreadDied))
-}
-
 impl Drop for CaptureThread {
     fn drop(&mut self) {
         self.frames.close();
         if let Some(thread) = self.thread.take() {
-            let _ = join(thread);
+            let _ = self.stuck.join(thread);
         }
     }
 }
@@ -284,6 +322,7 @@ impl Drop for CaptureThread {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn corrupt_input_is_an_error() {
@@ -306,25 +345,42 @@ mod tests {
     }
 
     #[test]
-    fn stopping_a_stalled_camera_does_not_hang() {
-        struct Stuck;
-        impl CaptureSource for Stuck {
+    fn stuck_cameras_do_not_hang_and_cannot_pile_up() {
+        static STUCK: Stuck = Stuck(Mutex::new(Vec::new()));
+        struct Blocked(Arc<AtomicBool>);
+        impl CaptureSource for Blocked {
             fn describe(&self) -> String {
-                "stuck".into()
+                "blocked".into()
             }
             fn size(&self) -> (u32, u32) {
                 (2, 2)
             }
             fn next_frame(&mut self) -> Result<Frame, CaptureError> {
-                std::thread::sleep(Duration::from_secs(3600));
+                while !self.0.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 Err(CaptureError::ThreadDied)
             }
         }
-        let start = Instant::now();
-        let capture = CaptureThread::start(|| Ok(Stuck)).unwrap();
-        assert!(matches!(capture.stop(), Err(CaptureError::Stalled)));
-        drop(CaptureThread::start(|| Ok(Stuck)).unwrap());
-        assert!(start.elapsed() < Duration::from_secs(5));
+        let release = Arc::new(AtomicBool::new(false));
+        let start = || {
+            let release = release.clone();
+            CaptureThread::start_in(&STUCK, || Ok(Blocked(release)))
+        };
+        let began = Instant::now();
+        assert!(matches!(start().unwrap().stop(), Err(CaptureError::Stalled)));
+        for n in 2..=MAX_STUCK {
+            drop(start().unwrap());
+            assert_eq!(STUCK.count(), n);
+        }
+        assert!(matches!(start(), Err(CaptureError::TooManyStuck)));
+        assert!(began.elapsed() < Duration::from_secs(6));
+
+        // Once the driver lets go, the threads are gone and the camera works again.
+        release.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(STUCK.count(), 0);
+        assert!(start().is_ok());
     }
 
     #[test]

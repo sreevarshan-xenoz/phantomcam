@@ -113,8 +113,8 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
 /// A composited frame being copied back from the GPU.
 pub struct Pending {
     device: wgpu::Device,
-    buffer: Option<wgpu::Buffer>,
-    mapped: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    buffer: wgpu::Buffer,
+    mapping: Mapping,
     submission: wgpu::SubmissionIndex,
     give_back: mpsc::Sender<wgpu::Buffer>,
     size: (u32, u32),
@@ -122,38 +122,61 @@ pub struct Pending {
     captured_at: Instant,
 }
 
+enum Mapping {
+    Waiting(mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>),
+    Mapped,
+    Failed,
+}
+
+fn readback_failed(e: impl std::fmt::Display) -> RenderError {
+    RenderError::Readback(e.to_string())
+}
+
 impl Pending {
     /// Waits for the GPU. Call it away from the rendering thread.
-    pub fn wait(self) -> Result<Frame, RenderError> {
-        let fail = |e: &dyn std::fmt::Display| RenderError::Readback(e.to_string());
-        let wait = wgpu::PollType::Wait {
-            submission_index: Some(self.submission.clone()),
-            timeout: Some(Duration::from_secs(2)),
-        };
-        self.device.poll(wait).map_err(|e| fail(&e))?;
-        // Another thread's poll may be the one that runs the callback.
-        self.mapped
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|e| fail(&e))?
-            .map_err(|e| fail(&e))?;
+    pub fn wait(mut self) -> Result<Frame, RenderError> {
+        self.finish()?;
         let (width, height) = self.size;
         let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-        if let Some(buffer) = &self.buffer {
-            let data = buffer.slice(..).get_mapped_range().map_err(|e| fail(&e))?;
+        {
+            let data = self.buffer.slice(..).get_mapped_range().map_err(readback_failed)?;
             for row in data.chunks_exact(padded_row(width) as usize) {
                 rgba.extend_from_slice(&row[..width as usize * 4]);
             }
         }
         Ok(Frame::new(self.id, self.captured_at, width, height, rgba)?)
     }
+
+    fn finish(&mut self) -> Result<(), RenderError> {
+        let Mapping::Waiting(mapped) = std::mem::replace(&mut self.mapping, Mapping::Failed) else {
+            return Ok(());
+        };
+        let wait = wgpu::PollType::Wait {
+            submission_index: Some(self.submission.clone()),
+            timeout: Some(Duration::from_secs(2)),
+        };
+        self.device.poll(wait).map_err(readback_failed)?;
+        // Another thread's poll may be the one that runs the callback.
+        mapped
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(readback_failed)?
+            .map_err(readback_failed)?;
+        self.mapping = Mapping::Mapped;
+        Ok(())
+    }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        if let Some(buffer) = self.buffer.take() {
-            // Also cancels a mapping that has not finished.
-            buffer.unmap();
-            let _ = self.give_back.send(buffer);
+        // Unmapping while another thread completes the mapping is a fatal error in
+        // wgpu 30, so an unread picture is waited for as well.
+        if matches!(self.mapping, Mapping::Waiting(_)) {
+            let _ = self.finish();
+        }
+        // A buffer whose mapping failed is not used again.
+        if matches!(self.mapping, Mapping::Mapped) {
+            self.buffer.unmap();
+            let _ = self.give_back.send(self.buffer.clone());
         }
     }
 }
@@ -332,8 +355,8 @@ impl Renderer {
         });
         Ok(Some(Pending {
             device: self.device.clone(),
-            buffer: Some(buffer),
-            mapped,
+            buffer,
+            mapping: Mapping::Waiting(mapped),
             submission,
             give_back: self.give_back.clone(),
             size: self.size,
@@ -516,5 +539,29 @@ mod tests {
         assert!(r.compose(Look::Live(&noise(1, 32, 64, 1))).is_err());
         let bars = |seconds| show(&r, Look::TestPattern { seconds });
         assert!(bars(0.0) != bars(0.5));
+    }
+
+    /// Dropping one while another thread's submit is completing its mapping used to crash wgpu.
+    #[test]
+    #[ignore = "needs a hardware GPU"]
+    fn pictures_can_be_dropped_unread_while_others_are_made() {
+        let r = renderer(64, 64);
+        let (tx, rx) = mpsc::channel::<Pending>();
+        let dropper = std::thread::spawn(move || {
+            for (i, pending) in rx.into_iter().enumerate() {
+                // Sweep across the time a mapping takes.
+                std::thread::sleep(Duration::from_micros(i as u64 % 40 * 20));
+                drop(pending);
+            }
+        });
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) {
+            if let Some(pending) = r.compose(Look::Slate).unwrap() {
+                let _ = tx.send(pending);
+            }
+        }
+        drop(tx);
+        dropper.join().unwrap();
+        assert!(r.compose(Look::Slate).unwrap().is_some(), "readback buffers were lost");
     }
 }

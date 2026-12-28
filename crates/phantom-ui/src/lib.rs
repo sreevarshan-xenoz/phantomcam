@@ -44,22 +44,38 @@ impl App {
         let pressed = |key| ui.input(|i| i.key_pressed(key));
         let (space, b, r) = (pressed(egui::Key::Space), pressed(egui::Key::B), pressed(egui::Key::R));
         ui.horizontal(|ui| {
-            let label = if status.hidden {
+            let label = if status.view.hidden {
                 "Reappear (Space)"
             } else {
                 "Disappear (Space)"
             };
-            let hide = ui.add_enabled(status.has_room, egui::Button::new(label));
-            if hide.on_disabled_hover_text("Calibrate the empty room first").clicked() || (space && status.has_room) {
+            let hide = ui.add_enabled(status.view.has_room, egui::Button::new(label));
+            if hide.on_disabled_hover_text("Calibrate the empty room first").clicked()
+                || (space && status.view.has_room)
+            {
                 self.engine.send(Command::ToggleHidden);
             }
-            let label = if status.blank { "Show video (B)" } else { "Blank (B)" };
+            let label = if status.view.blank {
+                "Show video (B)"
+            } else {
+                "Blank (B)"
+            };
             if ui.button(label).clicked() || b {
-                self.engine.send(Command::SetBlank(!status.blank));
+                self.engine.send(Command::SetBlank(!status.view.blank));
             }
             if ui.button("Reset to live (R)").clicked() || r {
                 self.countdown = None;
                 self.engine.send(Command::Reset);
+            }
+            let mut live = status.view.live_background;
+            let hint = "While hidden, blend in live pixels that look like the room. Livelier, but not private: \
+                        you could be faintly visible if you are dressed like the wall.";
+            if ui
+                .checkbox(&mut live, "Live background (not private)")
+                .on_hover_text(hint)
+                .changed()
+            {
+                self.engine.send(Command::SetLiveBackground(live));
             }
             ui.separator();
             match (self.countdown, status.calibrating) {
@@ -113,17 +129,26 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             let red = egui::Color32::LIGHT_RED;
             match (&self.broadcasting_to, &status.output_error) {
+                (Some(device), None) if status.output_stuck => {
+                    ui.colored_label(red, format!("{device} is not accepting video"))
+                }
                 (Some(device), None) => ui.colored_label(red, format!("BROADCASTING to {device}")),
                 (Some(device), Some(e)) => ui.colored_label(red, format!("Broadcast to {device} stopped: {e}")),
                 (None, _) => ui.label("Preview only: nothing is being broadcast"),
             };
-            let state = match (status.blank, status.hidden) {
+            let state = match (status.view.blank, status.view.hidden) {
                 (true, _) => "Blanked",
                 (false, true) => "Hidden",
                 (false, false) => "Visible",
             };
             ui.label(format!("{state} | {} | {:.0} fps", status.camera, self.fps.2));
             self.controls(ui, &status);
+            if status.stuck_cameras > 0 {
+                ui.colored_label(
+                    red,
+                    format!("{} camera connections are stuck in the driver", status.stuck_cameras),
+                );
+            }
             if !self.engine.is_running() {
                 ui.colored_label(red, "The video engine stopped. Restart PhantomCam.");
             } else if let Some(message) = &status.message {

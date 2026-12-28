@@ -29,6 +29,8 @@ pub struct TransientDetector {
     pending: Vec<f32>,
     hops: u64,
     noise_floor: f32,
+    /// When the next block should start, if nothing was lost.
+    expected: Option<Instant>,
     /// Previous input and output of the DC filter.
     dc: (f32, f32),
     event: Option<Event>,
@@ -36,6 +38,8 @@ pub struct TransientDetector {
     high_bin: usize,
 }
 
+/// Timestamps of consecutive blocks can be this far off before it counts as a gap.
+const MAX_JITTER: Duration = Duration::from_millis(20);
 const WARMUP_HOPS: u64 = 20;
 const ONSET_RATIO: f32 = 6.0;
 const MIN_PEAK: f32 = 0.02;
@@ -51,6 +55,7 @@ impl TransientDetector {
             pending: Vec::new(),
             hops: 0,
             noise_floor: 0.0,
+            expected: None,
             dc: (0.0, 0.0),
             event: None,
             fft: FftPlanner::new().plan_fft_forward(hop * 2),
@@ -61,8 +66,21 @@ impl TransientDetector {
 
     /// `captured_at` is the time of the first sample.
     pub fn push(&mut self, samples: &[f32], captured_at: Instant) -> Vec<AudioTransient> {
+        let length = |samples: usize| Duration::from_secs_f64(samples as f64 / (self.hop * 100) as f64);
+        let continues = self.expected.is_some_and(|expected| {
+            let (early, late) = (expected.min(captured_at), expected.max(captured_at));
+            late.duration_since(early) < MAX_JITTER
+        });
+        self.expected = Some(captured_at + length(samples.len()));
+        if !continues {
+            // Audio was lost. Joining the pieces would invent a click and shift later timestamps.
+            self.pending.clear();
+            self.window.fill(0.0);
+            self.event = None;
+            self.dc = (samples.first().copied().unwrap_or(0.0), 0.0);
+        }
         // The first hop can begin with samples left over from the previous block.
-        let leftover = Duration::from_secs_f64(self.pending.len() as f64 / (self.hop * 100) as f64);
+        let leftover = length(self.pending.len());
         let start = captured_at.checked_sub(leftover).unwrap_or(captured_at);
         self.pending.extend_from_slice(samples);
         let mut found = Vec::new();
@@ -230,6 +248,26 @@ mod tests {
         let found = detect(&track);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!((found[0].0 - 700.0).abs() <= 10.0);
+    }
+
+    #[test]
+    fn a_gap_neither_sounds_like_a_click_nor_shifts_later_times() {
+        let mut track = noise(RATE * 3, 0.002, 1);
+        // The level differs across the gap, which would be a loud step if joined.
+        track[RATE * 3 / 2..].iter_mut().for_each(|s| *s += 0.5);
+        add(&mut track, 2000, click(0.4));
+        let mut d = TransientDetector::new(RATE as u32);
+        let start = Instant::now();
+        let mut found = Vec::new();
+        for (i, block) in track.chunks(333).enumerate() {
+            let ms = (i * 333) as f64 / 48.0;
+            if !(1400.0..1700.0).contains(&ms) {
+                found.extend(d.push(block, start + Duration::from_secs_f64(ms / 1000.0)));
+            }
+        }
+        assert_eq!(found.len(), 1, "{found:?}");
+        let at = (found[0].onset - start).as_secs_f32() * 1000.0;
+        assert!((at - 2000.0).abs() <= 10.0, "{at}");
     }
 
     #[test]

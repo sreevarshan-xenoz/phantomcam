@@ -4,7 +4,8 @@ pub mod color;
 mod mailbox;
 
 pub use mailbox::Mailbox;
-use std::time::Instant;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// One video frame: tightly packed RGBA8, full-range sRGB, top row first.
 #[derive(Clone, Debug)]
@@ -61,6 +62,18 @@ impl Frame {
             rgba,
         })
     }
+}
+
+/// Joins a thread that might be stuck in a driver. Gives the handle back after `limit`.
+pub fn join_within<T>(thread: JoinHandle<T>, limit: Duration) -> Result<std::thread::Result<T>, JoinHandle<T>> {
+    let deadline = Instant::now() + limit;
+    while !thread.is_finished() {
+        if Instant::now() > deadline {
+            return Err(thread);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(thread.join())
 }
 
 #[cfg(test)]

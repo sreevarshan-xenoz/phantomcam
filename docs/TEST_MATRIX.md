@@ -8,7 +8,7 @@ PASS means it ran and was checked. CI covers only the automated, non-hardware ro
 |---|---|---|
 | Unit tests | `cargo test --workspace` | PASS |
 | Compositor: exact live video, privacy limit, bounded readback | `-- --include-ignored` | PASS (Intel UHD, Vulkan) |
-| Engine: no leaks while hidden, blank and reset, 100 toggles | `-- --include-ignored` | PASS |
+| Engine: no leaks from the moment of hiding, faults, slow and blocked output, 8 reconnections | `-- --include-ignored` | PASS |
 | Licenses and advisories | `cargo deny check` | PASS |
 | Models against upstream reference | `-- --include-ignored` | PASS |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | PASS |

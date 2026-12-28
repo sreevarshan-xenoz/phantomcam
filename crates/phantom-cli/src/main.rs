@@ -330,12 +330,14 @@ fn benchmark(input: InputArgs, models: ModelArgs, seconds: u64) -> Result<()> {
     // Timing needs some room picture, not a clean one, so a person in view is fine.
     engine.send(Action::Calibrate { ignore_person: true });
     let start = Instant::now();
-    while !engine.status().has_room && start.elapsed() < Duration::from_secs(10) {
+    while !engine.status().view.has_room && start.elapsed() < Duration::from_secs(10) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    if engine.status().has_room {
+    if engine.status().view.has_room {
         engine.send(Action::ToggleHidden);
-        measure("whole pipeline, hidden");
+        measure("whole pipeline, hidden, room only (latency excludes the camera)");
+        engine.send(Action::SetLiveBackground(true));
+        measure("whole pipeline, hidden, live background");
     } else {
         println!(
             "whole pipeline, hidden: NOT RUN: {}",

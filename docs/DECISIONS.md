@@ -17,8 +17,13 @@
 | Virtual inputs | Refused by driver (`v4l2 loopback`) on Linux, by name elsewhere | A name can be changed; the driver cannot |
 | Stalled camera | Stop waits 1 s, then abandons the thread | nokhwa has no read timeout, so a dead driver would hang shutdown |
 | Dependency policy | `cargo deny` in CI | Licenses must be AGPL-3.0 compatible; `self_cell` is used under Apache-2.0, not GPL-2.0 |
-| Hidden video | A live pixel is shown only where it already nearly matches the room picture | The mask alone cannot be trusted: a missed person would be broadcast. The cost is that real changes behind you, such as a door opening, stay invisible too |
-| Mask timing | Segment, then composite the same frame, on one thread | A late mask leaks a moving person. Costs about 23 ms of latency while hidden on the test laptop |
+| Hidden video, default | Exactly the stored room picture; nothing from the camera is used | The only version that can be called private |
+| Hidden video, live background | Optional. A live pixel is shown only where it already nearly matches the room | Livelier, but **not private**: someone dressed like the wall could be faintly visible. Labelled that way in the app |
+| Switching to hidden or blank | Pictures carry the generation of the view they were made for, checked just before writing. The switch also waits up to 50 ms for a write in progress | Once the switch returns, no older picture starts to go out. A picture already handed over can still be on screen in the call until the next one |
+| Unread GPU pictures | Always waited for before their buffer is released | Unmapping while another thread completes the mapping is a fatal error in wgpu 30; it crashed about 1 test run in 5 |
+| Stuck camera threads | At most 3, shown in the window, then new opens are refused | A thread stuck in a driver cannot be killed and may keep the camera busy |
+| Lost audio | A gap over 20 ms restarts detection | Joining the pieces would invent a click and shift timestamps |
+| Mask timing | Segment, then composite the same frame, on one thread | A late mask leaks a moving person. Only the live background needs a mask; it costs about 23 ms on the test laptop |
 | Readback | Three buffers, waited for on the output thread | The render thread no longer waits for the GPU. When all are busy that frame is skipped |
 | Lost camera | While hidden or blanked the output stays safe; live video becomes a slate after 1 s | Never falls back to raw video |
 | Crates | `phantom-gestures` and `phantom-effects` not created | They get created when there is code for them |
