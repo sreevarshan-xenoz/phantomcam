@@ -7,7 +7,9 @@ PASS means it ran and was checked. CI covers only the automated, non-hardware ro
 | Area | Command | Development laptop |
 |---|---|---|
 | Unit tests | `cargo test --workspace` | PASS |
-| GPU exact passthrough, padded rows, size check | `-- --include-ignored` | PASS (Intel UHD, Vulkan) |
+| Compositor: exact live video, privacy limit, bounded readback | `-- --include-ignored` | PASS (Intel UHD, Vulkan) |
+| Engine: no leaks while hidden, blank and reset, 100 toggles | `-- --include-ignored` | PASS |
+| Licenses and advisories | `cargo deny check` | PASS |
 | Models against upstream reference | `-- --include-ignored` | PASS |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
 
@@ -17,8 +19,10 @@ PASS means it ran and was checked. CI covers only the automated, non-hardware ro
 |---|---|---|---|
 | Camera 720p30 capture | PASS | NOT RUN | NOT RUN |
 | Camera released and reopened | PASS | NOT RUN | NOT RUN |
-| Preview window | PASS, synthetic input | NOT RUN | NOT RUN |
+| App window | PASS, synthetic input | NOT RUN | NOT RUN |
 | Microphone capture | PASS | NOT RUN | NOT RUN |
+| Microphone shared with another app | PASS, `parec` | NOT RUN | NOT RUN |
+| Real person hidden in a real room | NOT RUN | NOT RUN | NOT RUN |
 | Real finger snaps detected | NOT RUN | NOT RUN | NOT RUN |
 | Physical camera refused as output | PASS | NOT RUN | n/a |
 | Virtual camera test pattern | BLOCKED, no v4l2loopback | NOT RUN | NOT IMPLEMENTED |

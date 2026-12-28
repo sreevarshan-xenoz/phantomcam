@@ -8,6 +8,4 @@ publish.workspace = true
 
 [dependencies]
 eframe.workspace = true
-phantom-capture.workspace = true
-phantom-core.workspace = true
-phantom-render.workspace = true
+phantom-engine.workspace = true

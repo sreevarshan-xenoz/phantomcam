@@ -16,6 +16,7 @@ phantom-audio = { path = "crates/phantom-audio" }
 phantom-vision = { path = "crates/phantom-vision" }
 phantom-render = { path = "crates/phantom-render" }
 phantom-output = { path = "crates/phantom-output" }
+phantom-engine = { path = "crates/phantom-engine" }
 phantom-ui = { path = "crates/phantom-ui" }
 anyhow = "1.0.105"
 bytemuck = { version = "1.25.2", features = ["derive"] }

@@ -147,7 +147,7 @@ fn decode(format: FrameFormat, raw: &[u8], width: u32, height: u32) -> Result<Ve
     }
 }
 
-/// Generated moving gradient, paced at `fps`. For tests and offline benchmarks only.
+/// Generated still gradient with a bar moving across it, paced at `fps`. For tests and offline benchmarks only.
 pub struct SyntheticSource {
     size: (u32, u32),
     interval: Duration,
@@ -180,10 +180,16 @@ impl CaptureSource for SyntheticSource {
         self.next_at = Instant::now().max(self.next_at) + self.interval;
         self.next_id += 1;
         let (w, h) = self.size;
-        let shift = self.next_id as u32 * 4;
-        let rgba = (0..h)
-            .flat_map(|y| (0..w).flat_map(move |x| [(x + shift) as u8, y as u8, 128, 255]))
-            .collect();
+        // The bar covers a thirtieth of the width, so most of the picture stays put.
+        let bar = self.next_id as u32 * 4 % w.max(1);
+        let pixel = move |x, y| {
+            if (bar..bar + w / 30).contains(&x) {
+                [255; 4]
+            } else {
+                [(x * 255 / w) as u8, (y * 255 / h) as u8, 128, 255]
+            }
+        };
+        let rgba = (0..h).flat_map(|y| (0..w).flat_map(move |x| pixel(x, y))).collect();
         Ok(Frame::new(self.next_id, Instant::now(), w, h, rgba)?)
     }
 }

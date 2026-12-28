@@ -19,20 +19,18 @@ pub enum OutputError {
     Unsupported,
 }
 
-pub trait VirtualCameraSink {
+pub trait VirtualCameraSink: Send {
     fn send(&mut self, frame: &Frame) -> Result<(), OutputError>;
 }
 
 /// Writes YUYV frames to `W`. The device is one `W`; tests use a `Vec`.
-// Only Linux has a backend that uses this so far; its tests run everywhere.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct YuyvWriter<W> {
     writer: W,
     size: (u32, u32),
     buffer: Vec<u8>,
 }
 
-impl<W: io::Write> VirtualCameraSink for YuyvWriter<W> {
+impl<W: io::Write + Send> VirtualCameraSink for YuyvWriter<W> {
     fn send(&mut self, frame: &Frame) -> Result<(), OutputError> {
         let got = (frame.width, frame.height);
         if got != self.size {
@@ -51,6 +49,15 @@ impl<W: io::Write> VirtualCameraSink for YuyvWriter<W> {
         }
         Ok(())
     }
+}
+
+/// Does all the work of an output but throws the result away, for benchmarks.
+pub fn discard(width: u32, height: u32) -> Box<dyn VirtualCameraSink> {
+    Box::new(YuyvWriter {
+        writer: io::sink(),
+        size: (width, height),
+        buffer: Vec::new(),
+    })
 }
 
 /// Opens a virtual camera. On Linux `path` is a v4l2loopback device node.

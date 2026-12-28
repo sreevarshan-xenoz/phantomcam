@@ -1,13 +1,15 @@
 //! ONNX inference: person segmentation and hand landmarks. CPU only for now.
 
+mod background;
 mod hands;
 mod manifest;
 mod sample;
 mod segment;
 
+pub use background::{Calibration, CalibrationError, Room, RoomMatch, expand};
 pub use hands::{HandDetector, HandLandmarker, HandObservation, Palm};
 pub use manifest::{Manifest, ModelInfo};
-pub use segment::{AlphaMask, PersonSegmenter};
+pub use segment::PersonSegmenter;
 
 use ort::environment::{Environment, GlobalThreadPoolOptions};
 use ort::session::Session;

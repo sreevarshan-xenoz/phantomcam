@@ -17,6 +17,21 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
+/// Person probability per pixel, at model resolution.
+#[derive(Clone, Debug)]
+pub struct AlphaMask {
+    /// The frame this was computed from. It must not be used with any other.
+    pub frame_id: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Values in 0..=1, row by row.
+    pub values: Vec<f32>,
+}
+
+/// While hidden, no visible pixel may differ from the empty-room picture by more
+/// than this (0..=1 per channel), whatever the person mask says.
+pub const ROOM_TOLERANCE: f32 = 0.1;
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("invalid frame: {width}x{height} with {bytes} bytes of RGBA")]
 pub struct BadFrame {

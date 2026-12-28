@@ -16,6 +16,10 @@
 | Virtual inputs | Refused by driver (`v4l2 loopback`) on Linux, by name elsewhere | A name can be changed; the driver cannot |
 | Stalled camera | Stop waits 1 s, then abandons the thread | nokhwa has no read timeout, so a dead driver would hang shutdown |
 | Dependency policy | `cargo deny` in CI | Licenses must be AGPL-3.0 compatible; `self_cell` is used under Apache-2.0, not GPL-2.0 |
+| Hidden video | A live pixel is shown only where it already nearly matches the room picture | The mask alone cannot be trusted: a missed person would be broadcast. The cost is that real changes behind you, such as a door opening, stay invisible too |
+| Mask timing | Segment, then composite the same frame, on one thread | A late mask leaks a moving person. Costs about 23 ms of latency while hidden on the test laptop |
+| Readback | Three buffers, waited for on the output thread | The render thread no longer waits for the GPU. When all are busy that frame is skipped |
+| Lost camera | While hidden or blanked the output stays safe; live video becomes a slate after 1 s | Never falls back to raw video |
 | Crates | `phantom-gestures` and `phantom-effects` not created | They get created when there is code for them |
 | Fixture photos | Downloaded, never committed | They show real people. Hashes and reference numbers are committed |
 

@@ -11,14 +11,13 @@ anyhow.workspace = true
 clap.workspace = true
 phantom-audio.workspace = true
 phantom-capture.workspace = true
-phantom-core.workspace = true
+phantom-engine.workspace = true
 phantom-output.workspace = true
 phantom-render.workspace = true
 phantom-ui.workspace = true
 phantom-vision.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-wgpu.workspace = true
 
 [[bin]]
 name = "phantomcam"

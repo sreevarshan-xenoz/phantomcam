@@ -2,17 +2,18 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use phantom_audio::{Microphone, TransientDetector};
 use phantom_capture::{CameraSource, CaptureThread, SyntheticSource};
-use phantom_output::VirtualCameraSink;
-use phantom_render::{Mode, Renderer, headless_device};
+use phantom_engine::{Command as Action, Engine, OpenCamera, Segment};
+use phantom_render::{Look, Renderer, headless_device};
 use phantom_vision::{HandDetector, HandLandmarker, Manifest, PersonSegmenter};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
     name = "phantomcam",
     version,
-    about = "Local gesture-controlled virtual webcam (Phase 0 diagnostics)"
+    about = "Local gesture-controlled virtual webcam (early development)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -27,7 +28,7 @@ enum Command {
     Devices,
     /// Verify model hashes and tensor metadata.
     Models(ModelArgs),
-    /// Time capture, GPU, readback and inference. Sends nothing to a virtual camera.
+    /// Time the whole pipeline, visible and hidden, then hand tracking. Sends nothing to a virtual camera.
     Benchmark {
         #[command(flatten)]
         input: InputArgs,
@@ -36,10 +37,15 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         seconds: u64,
     },
-    /// Show the input in a local window. Sends nothing to a virtual camera.
-    Preview {
+    /// Open the app window. Broadcasts only if --device is given.
+    App {
         #[command(flatten)]
         input: InputArgs,
+        #[command(flatten)]
+        models: ModelArgs,
+        /// Virtual camera to send the processed video to, such as /dev/video20.
+        #[arg(long)]
+        device: Option<String>,
     },
     /// Report snap-like sounds from the default microphone. Nothing is recorded.
     Mic {
@@ -48,10 +54,14 @@ enum Command {
     },
     /// Send a generated moving test pattern to a virtual camera.
     OutputTest {
-        #[command(flatten)]
-        input: InputArgs,
         #[arg(long)]
         device: String,
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        #[arg(long, default_value_t = 720)]
+        height: u32,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
         #[arg(long)]
         seconds: Option<u64>,
     },
@@ -93,24 +103,30 @@ struct InputArgs {
 }
 
 impl InputArgs {
-    fn start(&self) -> Result<CaptureThread> {
+    fn opener(&self) -> Arc<OpenCamera> {
         let &InputArgs {
+            source,
             camera,
             width,
             height,
             fps,
-            ..
         } = self;
-        let capture = match self.source {
+        Arc::new(move || match source {
             Source::Camera => CaptureThread::start(move || CameraSource::open(camera, width, height, fps)),
-            Source::Synthetic => {
-                ensure!(width > 0 && height > 0, "width and height must be positive");
-                CaptureThread::start(move || Ok(SyntheticSource::new(width, height, fps)))
-            }
-        }?;
+            Source::Synthetic => CaptureThread::start(move || Ok(SyntheticSource::new(width, height, fps))),
+        })
+    }
+
+    fn start(&self) -> Result<CaptureThread> {
+        let capture = self.opener()()?;
         println!("input: {}", capture.description);
         Ok(capture)
     }
+}
+
+fn segmenter(models: &Path) -> Result<Box<Segment>> {
+    let mut person = PersonSegmenter::open(models)?;
+    Ok(Box::new(move |frame| person.run(frame)))
 }
 
 fn main() -> Result<()> {
@@ -123,24 +139,42 @@ fn main() -> Result<()> {
         Command::Devices => devices(),
         Command::Models(args) => models(args),
         Command::Benchmark { input, models, seconds } => benchmark(input, models, seconds),
-        Command::Preview { input } => {
-            let capture = input.start()?;
-            phantom_ui::run_preview(capture).map_err(|e| anyhow::anyhow!("preview window: {e}"))
-        }
+        Command::App { input, models, device } => app(input, models, device),
         Command::Mic { seconds } => mic(seconds),
-        Command::OutputTest { input, device, seconds } => {
-            let capture = InputArgs {
-                source: Source::Synthetic,
-                ..input
-            }
-            .start()?;
-            broadcast(capture, Mode::TestPattern, &device, input.fps, seconds)
-        }
+        Command::OutputTest {
+            device,
+            width,
+            height,
+            fps,
+            seconds,
+        } => output_test(&device, (width, height), fps, seconds),
         Command::Passthrough { input, device, seconds } => {
             ensure!(input.source == Source::Camera, "use output-test for generated video");
-            broadcast(input.start()?, Mode::Passthrough, &device, input.fps, seconds)
+            passthrough(input, &device, seconds)
         }
     }
+}
+
+fn app(input: InputArgs, models: ModelArgs, device: Option<String>) -> Result<()> {
+    // Opened before the window, so problems are reported in the terminal.
+    let capture = input.start()?;
+    let segment = segmenter(&models.models)?;
+    let (width, height) = capture.size;
+    let sink = device
+        .as_ref()
+        .map(|path| phantom_output::open(path, width, height, input.fps))
+        .transpose()?;
+    let open = input.opener();
+    phantom_ui::run(device, move |gpu| {
+        let renderer = Renderer::new(gpu.device, gpu.queue, width, height);
+        let view = renderer.output_view();
+        Ok((
+            Engine::start(capture, open, renderer, segment, sink),
+            view,
+            (width, height),
+        ))
+    })
+    .map_err(|e| anyhow::anyhow!("window: {e}"))
 }
 
 fn doctor(args: ModelArgs) -> Result<()> {
@@ -246,93 +280,104 @@ fn models(args: ModelArgs) -> Result<()> {
     Ok(())
 }
 
-/// Milliseconds, summarised as percentiles.
-#[derive(Default)]
-struct Timings(Vec<f32>);
-
-impl Timings {
-    fn add(&mut self, since: Instant) {
-        self.0.push(since.elapsed().as_secs_f32() * 1000.0);
-    }
-
-    fn print(&mut self, name: &str) {
-        self.0.sort_by(f32::total_cmp);
-        let Some(last) = self.0.len().checked_sub(1) else {
-            return println!("  {name:<26} no samples");
-        };
-        let at = |q: f32| self.0[(last as f32 * q).round() as usize];
-        println!(
-            "  {name:<26} p50 {:>6.2} ms   p95 {:>6.2} ms   max {:>6.2} ms   n={}",
-            at(0.5),
-            at(0.95),
-            at(1.0),
-            last + 1
-        );
-    }
+/// Prints percentiles of durations in milliseconds.
+fn print_timings(name: &str, samples: impl IntoIterator<Item = f32>) {
+    let mut sorted: Vec<f32> = samples.into_iter().collect();
+    sorted.sort_by(f32::total_cmp);
+    let Some(last) = sorted.len().checked_sub(1) else {
+        return println!("  {name:<34} no samples");
+    };
+    let at = |q: f32| sorted[(last as f32 * q).round() as usize];
+    println!(
+        "  {name:<34} p50 {:>6.2} ms   p95 {:>6.2} ms   max {:>6.2} ms   n={}",
+        at(0.5),
+        at(0.95),
+        at(1.0),
+        last + 1
+    );
 }
 
 const STALLED: Duration = Duration::from_secs(5);
 
+/// Resident memory in MB, where the OS makes it easy to read.
+fn memory() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
+}
+
 fn benchmark(input: InputArgs, models: ModelArgs, seconds: u64) -> Result<()> {
-    let mut person = PersonSegmenter::open(&models.models)?;
-    let mut palms = HandDetector::open(&models.models)?;
-    let mut hands = HandLandmarker::open(&models.models)?;
     let (info, device, queue) = headless_device()?;
     println!("gpu: {} ({})", info.name, info.backend);
     let capture = input.start()?;
-    let renderer = Renderer::new(device, queue, capture.size.0, capture.size.1);
-
-    let mut out = Vec::new();
-    // Warm up, so first-use allocation is not counted.
-    if let Some(frame) = capture.frames.take(STALLED) {
-        renderer.render_to(&frame, Mode::Passthrough, 0.0, &mut out)?;
-        person.run(&frame)?;
-        palms.run(&frame)?;
-    }
-
-    println!("video path only, {seconds} s:");
-    let (mut gpu, mut age) = (Timings::default(), Timings::default());
-    let start = Instant::now();
-    let skipped = capture.frames.overwritten();
-    while start.elapsed() < Duration::from_secs(seconds) {
-        let Some(frame) = capture.frames.take(STALLED) else {
-            break;
-        };
-        let t = Instant::now();
-        renderer.render_to(&frame, Mode::Passthrough, 0.0, &mut out)?;
-        gpu.add(t);
-        age.add(frame.captured_at);
-    }
-    println!(
-        "  {:.1} fps, {} frames skipped",
-        age.0.len() as f32 / start.elapsed().as_secs_f32(),
-        capture.frames.overwritten() - skipped
+    let (width, height) = capture.size;
+    let engine = Engine::start(
+        capture,
+        input.opener(),
+        Renderer::new(device, queue, width, height),
+        segmenter(&models.models)?,
+        Some(phantom_output::discard(width, height)),
     );
-    gpu.print("upload+compute+readback");
-    age.print("frame age after readback");
+    let measure = |name: &str| {
+        // Let the first frames through, so start-up is not counted.
+        std::thread::sleep(Duration::from_secs(1));
+        engine.clear_timings();
+        let (start, before) = (Instant::now(), engine.status().frames);
+        std::thread::sleep(Duration::from_secs(seconds));
+        let status = engine.status();
+        println!(
+            "{name}, {seconds} s: {:.1} fps",
+            (status.frames - before) as f32 / start.elapsed().as_secs_f32()
+        );
+        print_timings("person mask", status.timings.segment);
+        print_timings("GPU submit (does not wait)", status.timings.submit);
+        print_timings("capture stamp to output written", status.timings.latency);
+    };
+    measure("whole pipeline, visible");
+    // Timing needs some room picture, not a clean one, so a person in view is fine.
+    engine.send(Action::Calibrate { ignore_person: true });
+    let start = Instant::now();
+    while !engine.status().has_room && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if engine.status().has_room {
+        engine.send(Action::ToggleHidden);
+        measure("whole pipeline, hidden");
+    } else {
+        println!(
+            "whole pipeline, hidden: NOT RUN: {}",
+            engine.status().message.unwrap_or("no room picture".into())
+        );
+    }
+    if let Some(e) = engine.status().output_error {
+        bail!("output failed: {e}");
+    }
+    if let Some(mb) = memory() {
+        println!("memory: {mb} MB resident");
+    }
+    drop(engine);
 
-    println!("inference on the same input, one model at a time, {seconds} s:");
-    let (mut seg, mut palm, mut hand) = (Timings::default(), Timings::default(), Timings::default());
+    println!("hand tracking alone (not in the pipeline yet), {seconds} s:");
+    let capture = input.start()?;
+    let mut palms = HandDetector::open(&models.models)?;
+    let mut hands = HandLandmarker::open(&models.models)?;
+    let (mut palm, mut hand) = (Vec::new(), Vec::new());
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(seconds) {
         let Some(frame) = capture.frames.take(STALLED) else {
             break;
         };
-        let t = Instant::now();
-        person.run(&frame)?;
-        seg.add(t);
         let t = Instant::now();
         let found = palms.run(&frame)?;
-        palm.add(t);
+        palm.push(t.elapsed().as_secs_f32() * 1000.0);
         if let Some(p) = found.first() {
             let t = Instant::now();
             hands.run(&frame, p)?;
-            hand.add(t);
+            hand.push(t.elapsed().as_secs_f32() * 1000.0);
         }
     }
-    seg.print("person mask");
-    palm.print("palm detection");
-    hand.print("hand landmarks (if seen)");
+    print_timings("palm detection", palm);
+    print_timings("hand landmarks (if seen)", hand);
     capture.stop().context("capture failed")
 }
 
@@ -373,28 +418,49 @@ fn mic(seconds: u64) -> Result<()> {
     Ok(())
 }
 
-fn broadcast(capture: CaptureThread, mode: Mode, path: &str, fps: u32, seconds: Option<u64>) -> Result<()> {
-    let (width, height) = capture.size;
+fn output_test(path: &str, (width, height): (u32, u32), fps: u32, seconds: Option<u64>) -> Result<()> {
+    let mut sink = phantom_output::open(path, width, height, fps)?;
     let (_, device, queue) = headless_device()?;
     let renderer = Renderer::new(device, queue, width, height);
-    let mut sink: Box<dyn VirtualCameraSink> = phantom_output::open(path, width, height, fps)?;
-    println!("broadcasting {mode:?} to {path} at {width}x{height}; Ctrl-C stops");
-    let mut age = Timings::default();
+    println!("sending a generated test pattern to {path} at {width}x{height}; Ctrl-C stops");
     let start = Instant::now();
+    let mut frames = 0;
     while seconds.is_none_or(|s| start.elapsed() < Duration::from_secs(s)) {
-        let Some(mut frame) = capture.frames.take(STALLED) else {
-            break;
+        let look = Look::TestPattern {
+            seconds: start.elapsed().as_secs_f32(),
         };
-        let mut out = Vec::new();
-        renderer.render_to(&frame, mode, start.elapsed().as_secs_f32(), &mut out)?;
-        frame.rgba = out;
-        sink.send(&frame)?;
-        // Bounded, so an open-ended broadcast does not grow.
-        if age.0.len() < 100_000 {
-            age.add(frame.captured_at);
+        if let Some(pending) = renderer.compose(look, true)? {
+            sink.send(&pending.wait()?)?;
+            frames += 1;
+        }
+        let next = start + Duration::from_secs(1) * frames / fps.max(1);
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+    }
+    println!(
+        "{frames} frames, {:.1} fps",
+        frames as f32 / start.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+fn passthrough(input: InputArgs, path: &str, seconds: Option<u64>) -> Result<()> {
+    let capture = input.start()?;
+    let (width, height) = capture.size;
+    let sink = phantom_output::open(path, width, height, input.fps)?;
+    let (_, device, queue) = headless_device()?;
+    let renderer = Renderer::new(device, queue, width, height);
+    let no_mask: Box<Segment> = Box::new(|_| unreachable!("passthrough never hides"));
+    let engine = Engine::start(capture, input.opener(), renderer, no_mask, Some(sink));
+    println!("sending LIVE CAMERA to {path} at {width}x{height}; Ctrl-C stops");
+    let start = Instant::now();
+    while engine.is_running() && seconds.is_none_or(|s| start.elapsed() < Duration::from_secs(s)) {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(e) = engine.status().output_error {
+            bail!("virtual camera: {e}");
         }
     }
-    println!("{:.1} fps", age.0.len() as f32 / start.elapsed().as_secs_f32());
-    age.print("capture to virtual camera");
-    capture.stop().context("capture failed")
+    let status = engine.status();
+    println!("{:.1} fps", status.frames as f32 / start.elapsed().as_secs_f32());
+    print_timings("capture stamp to virtual camera", status.timings.latency);
+    Ok(())
 }

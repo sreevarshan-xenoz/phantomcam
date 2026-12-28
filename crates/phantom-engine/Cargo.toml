@@ -1,0 +1,15 @@
+[package]
+name = "phantom-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+phantom-capture.workspace = true
+phantom-core.workspace = true
+phantom-output.workspace = true
+phantom-render.workspace = true
+phantom-vision.workspace = true
+wgpu.workspace = true

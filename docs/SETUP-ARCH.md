@@ -20,6 +20,7 @@ Check it, then start PhantomCam *before* opening the call app, because with
 phantomcam doctor
 phantomcam output-test --device /dev/video20    # generated colour bars
 phantomcam passthrough --device /dev/video20    # your live camera
+phantomcam app --device /dev/video20            # the app, broadcasting
 ```
 
 ## Undo

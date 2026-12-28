@@ -1,17 +1,6 @@
 use crate::{Model, VisionError, sample};
-use phantom_core::Frame;
+use phantom_core::{AlphaMask, Frame};
 use std::path::Path;
-use std::time::Instant;
-
-/// Person probability per pixel, at model resolution.
-pub struct AlphaMask {
-    pub frame_id: u64,
-    pub captured_at: Instant,
-    pub width: u32,
-    pub height: u32,
-    /// Values in 0..=1, row by row.
-    pub values: Vec<f32>,
-}
 
 /// PP-HumanSeg.
 pub struct PersonSegmenter {
@@ -41,7 +30,6 @@ impl PersonSegmenter {
         let values = self.model.run(&self.input)?.swap_remove(0).split_off(PIXELS);
         Ok(AlphaMask {
             frame_id: frame.id,
-            captured_at: frame.captured_at,
             width: SIZE,
             height: SIZE,
             values,
