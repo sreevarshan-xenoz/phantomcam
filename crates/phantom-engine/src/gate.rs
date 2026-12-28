@@ -11,6 +11,16 @@ pub struct View {
     /// not private: someone dressed like the wall could be faintly visible.
     pub live_background: bool,
     pub has_room: bool,
+    /// Finger snaps hide and show.
+    pub armed: bool,
+    /// Learning the user's snap. Snaps switch nothing meanwhile.
+    pub learning_snaps: bool,
+}
+
+impl View {
+    pub fn uses_snaps(&self) -> bool {
+        self.armed || self.learning_snaps
+    }
 }
 
 #[derive(Default)]
@@ -18,6 +28,7 @@ struct State {
     view: View,
     generation: u64,
     delivering: Option<Instant>,
+    changed: Option<Instant>,
 }
 
 /// Makes sure no picture made for an old view is delivered after the view changes.
@@ -29,6 +40,8 @@ pub struct Gate {
 
 /// How long a change waits for a write in progress. Only a blocked output takes this long.
 const WRITE_WAIT: Duration = Duration::from_millis(50);
+/// A snap this soon after another change is ignored, so it cannot undo a button just pressed.
+const SETTLE: Duration = Duration::from_millis(500);
 const STUCK: Duration = Duration::from_secs(1);
 
 impl Gate {
@@ -45,11 +58,33 @@ impl Gate {
     /// Changes the view. When this returns, no picture made earlier will start to
     /// be delivered, and none is still being delivered unless the output is blocked.
     pub fn change(&self, change: impl FnOnce(&mut View)) {
-        let mut state = self.lock();
+        self.apply(self.lock(), change);
+    }
+
+    /// Hides or shows because of a finger snap at `at`. False if snaps do not count now.
+    pub fn snap(&self, at: Instant) -> bool {
+        let state = self.lock();
+        let View {
+            armed,
+            learning_snaps,
+            blank,
+            has_room,
+            ..
+        } = state.view;
+        let settled = state.changed.is_none_or(|changed| at >= changed + SETTLE);
+        let counts = armed && !learning_snaps && !blank && has_room && settled;
+        if counts {
+            self.apply(state, |v| v.hidden = !v.hidden);
+        }
+        counts
+    }
+
+    fn apply(&self, mut state: MutexGuard<'_, State>, change: impl FnOnce(&mut View)) {
         let before = state.view;
         change(&mut state.view);
         if state.view != before {
             state.generation += 1;
+            state.changed = Some(Instant::now());
             let writing = |s: &mut State| s.delivering.is_some();
             drop(self.delivered.wait_timeout_while(state, WRITE_WAIT, writing));
         }
@@ -91,6 +126,49 @@ mod tests {
         assert!(view.hidden && gate.deliver(new, || ()));
         gate.change(|v| v.hidden = true);
         assert!(gate.deliver(new, || ()), "nothing changed, so nothing is old");
+    }
+
+    #[test]
+    fn snaps_count_only_when_armed_and_settled() {
+        let ready = View {
+            armed: true,
+            has_room: true,
+            ..Default::default()
+        };
+        let later = Instant::now() + Duration::from_secs(5);
+        let snapped = |view: View, at| {
+            let gate = Gate::default();
+            gate.change(|v| *v = view);
+            let counted = gate.snap(at);
+            assert_eq!(gate.current().0.hidden, view.hidden ^ counted);
+            counted
+        };
+        assert!(snapped(ready, later));
+        assert!(snapped(View { hidden: true, ..ready }, later));
+        assert!(!snapped(ready, Instant::now()), "too soon after a button");
+        assert!(!snapped(View { armed: false, ..ready }, later));
+        assert!(!snapped(
+            View {
+                has_room: false,
+                ..ready
+            },
+            later
+        ));
+        assert!(!snapped(
+            View {
+                learning_snaps: true,
+                ..ready
+            },
+            later
+        ));
+        assert!(!snapped(
+            View {
+                blank: true,
+                hidden: true,
+                ..ready
+            },
+            later
+        ));
     }
 
     #[test]

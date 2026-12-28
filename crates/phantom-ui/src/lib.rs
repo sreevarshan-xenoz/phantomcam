@@ -1,7 +1,7 @@
 //! The application window: processed preview and manual controls.
 
 use eframe::egui;
-use phantom_engine::{Command, Engine, Status};
+use phantom_engine::{Command, Engine, Phase, SnapCalibration, Status};
 use std::time::{Duration, Instant};
 
 /// Opens the window. `broadcasting_to` names the virtual camera in use, if any.
@@ -107,6 +107,41 @@ impl App {
             }
         });
     }
+
+    fn snap_controls(&self, ui: &mut egui::Ui, status: &Status) {
+        ui.horizontal(|ui| {
+            let mut armed = status.view.armed;
+            let hint = "Listens for finger snaps in view of the camera. The microphone is open only while this is on.";
+            if ui
+                .checkbox(&mut armed, "Snap to disappear and reappear")
+                .on_hover_text(hint)
+                .changed()
+            {
+                self.engine.send(Command::SetArmed(armed));
+            }
+            let learning = status.view.learning_snaps;
+            if ui.button(if learning { "Cancel" } else { "Learn my snap" }).clicked() {
+                self.engine.send(Command::LearnSnaps(!learning));
+            }
+            if learning {
+                ui.label(match status.snaps_learned {
+                    None => "Listening to the room, stay quiet".into(),
+                    Some(n) => format!("Snap in view of the camera: {n} of {}", SnapCalibration::SNAPS),
+                });
+            }
+            if status.view.uses_snaps() {
+                ui.label(match (status.hand_seen, status.snap_phase) {
+                    (false, _) => "No hand in view",
+                    (true, Phase::Ready) => "Ready to snap",
+                    (true, _) => "Hand in view",
+                });
+                if let Some(e) = &status.microphone_error {
+                    let text = format!("Judging snaps by movement alone, less reliable: {e}");
+                    ui.colored_label(egui::Color32::YELLOW, text);
+                }
+            }
+        });
+    }
 }
 
 impl eframe::App for App {
@@ -143,6 +178,7 @@ impl eframe::App for App {
             };
             ui.label(format!("{state} | {} | {:.0} fps", status.camera, self.fps.2));
             self.controls(ui, &status);
+            self.snap_controls(ui, &status);
             if status.stuck_cameras > 0 {
                 ui.colored_label(
                     red,

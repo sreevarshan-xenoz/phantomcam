@@ -1,5 +1,23 @@
 # Benchmarks
 
+## 2026-12-28, with strict hiding and snaps, development laptop (not the target machine)
+
+Same machine and method as below. `phantomcam benchmark --seconds 8`, release build, exit code 0.
+
+| Mode | Frame rate | Person mask p50 / p95 | Camera timestamp to output p50 / p95 |
+|---|---|---|---|
+| Visible | 30.0 fps | not run | 46.8 / 53.6 ms |
+| Visible, snaps armed | 30.1 fps | not run | 48.4 / 56.2 ms |
+| Hidden (room only) | 30.0 fps | not run | does not apply |
+| Hidden, live background | 30.0 fps | 19.8 / 25.1 ms | 68.7 / 76.9 ms |
+| Hidden, live background, snaps armed | 30.1 fps | 24.0 / 26.8 ms | 71.8 / 80.4 ms |
+
+Memory: 196 MB resident with everything loaded.
+
+**No hand was in view**, so the armed rows cover searching for a hand (every second
+frame, p95 16.9 and 21.8 ms) and listening, not following a hand. Time from a real
+snap to the switch has not been measured.
+
 ## 2026-12-28, whole pipeline, development laptop (not the target machine)
 
 Same machine as below. `phantomcam benchmark --seconds 10`, release build,

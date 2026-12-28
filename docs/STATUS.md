@@ -1,7 +1,7 @@
 # Status
 
-Updated 2026-12-28. **Phase 0 (compatibility spike) and Phase 1 (invisible person): in progress.** No platform
-is supported yet: nothing has been seen in Discord on either OS.
+Updated 2026-12-28. **Phases 0 (compatibility spike), 1 (invisible person) and 2 (snap
+detection): in progress.** No platform is supported yet: nothing has been seen in Discord on either OS.
 
 ## Phase 0 checklist
 
@@ -36,12 +36,29 @@ is supported yet: nothing has been seen in Discord on either OS.
 - [x] Both modes tested with a model that misses the person, fails or answers for another frame, and with a camera lost and reconnected
 - [x] A slow or blocked output neither builds up old pictures nor freezes the controls or shutdown
 - [x] Brightness correction for exposure changes; warning when the room no longer matches
+- [x] A camera stuck in its driver cannot pile up threads: at most 3, then a clear error. It may still hold the camera until it is unplugged
 - [x] Lost or stalled camera is reopened in the background, up to 10 times
 - [ ] **NOT RUN** A real person disappearing in a real room: edge quality, exposure shifts, reappearing elsewhere
 - [ ] **BLOCKED** The same through a virtual camera and Discord
 - [ ] **NOT STARTED** Refreshing the room picture over time. For now, calibrate again
 
+## Phase 2 checklist (snap detection)
+
+Tested with simulated hands and sounds only. **Accuracy on real snaps is unknown.**
+
+- [x] Hand tracking on its own thread, only while snaps are in use
+- [x] Movement and sound combined; lost audio does not create or misplace sounds
+- [x] Simulated snaps found once at every frame offset, also with a frame lost to motion blur
+- [x] Not triggered by: typing-like noise with or without a hand, silent movements, badly timed sounds, an opening hand, echoes
+- [x] Off by default; ignored when blanked, while learning and right after a button; buttons always work
+- [x] Losing the microphone falls back to clear movements, with a warning
+- [x] Learning the user's snap (in memory only)
+- [ ] **NOT RUN** Real snaps: hit rate, false triggers while talking, typing, clapping and gesturing, thresholds
+- [ ] **NOT RUN** Time from a real snap to the switch
+- [ ] **NOT STARTED** Saving learned settings
+
 ## Next
 
-Unblock and test the virtual camera, judge Phase 1 with a real person, then
-Phase 2: hand tracking on its own thread and snap detection.
+1. Virtual camera and Discord, once `v4l2loopback` is installed
+2. A real person disappearing (Phase 1), and real snaps with `phantomcam snaps` (Phase 2)
+3. Tune the thresholds from those numbers

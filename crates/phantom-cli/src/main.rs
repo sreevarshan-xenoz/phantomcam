@@ -1,10 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use phantom_audio::{Microphone, TransientDetector};
+use phantom_audio::{Ears, Microphone, TransientDetector};
 use phantom_capture::{CameraSource, CaptureThread, SyntheticSource};
-use phantom_engine::{Command as Action, Engine, OpenCamera, Segment};
+use phantom_engine::{Command as Action, Engine, OpenCamera, Segment, SnapInput};
+use phantom_gestures::{Pose, Settings, SnapDetector};
 use phantom_render::{Look, Renderer, headless_device};
-use phantom_vision::{HandDetector, HandLandmarker, Manifest, PersonSegmenter};
+use phantom_vision::{HandDetector, HandLandmarker, HandTracker, Manifest, PersonSegmenter};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,6 +51,15 @@ enum Command {
     /// Report snap-like sounds from the default microphone. Nothing is recorded.
     Mic {
         #[arg(long, default_value_t = 10)]
+        seconds: u64,
+    },
+    /// Show what snap detection sees: hand, sounds and snaps. Nothing is recorded or sent.
+    Snaps {
+        #[command(flatten)]
+        input: InputArgs,
+        #[command(flatten)]
+        models: ModelArgs,
+        #[arg(long, default_value_t = 20)]
         seconds: u64,
     },
     /// Send a generated moving test pattern to a virtual camera.
@@ -129,6 +139,17 @@ fn segmenter(models: &Path) -> Result<Box<Segment>> {
     Ok(Box::new(move |frame| person.run(frame)))
 }
 
+fn snap_input(models: &Path) -> Result<SnapInput> {
+    let mut tracker = HandTracker::open(models)?;
+    Ok(SnapInput {
+        track: Box::new(move |frame| tracker.update(frame)),
+        listen: Box::new(|| {
+            let mut ears = Ears::open_default()?;
+            Ok(Box::new(move || ears.listen()))
+        }),
+    })
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -141,6 +162,7 @@ fn main() -> Result<()> {
         Command::Benchmark { input, models, seconds } => benchmark(input, models, seconds),
         Command::App { input, models, device } => app(input, models, device),
         Command::Mic { seconds } => mic(seconds),
+        Command::Snaps { input, models, seconds } => snaps(input, models, seconds),
         Command::OutputTest {
             device,
             width,
@@ -166,7 +188,14 @@ fn app(input: InputArgs, models: ModelArgs, device: Option<String>) -> Result<()
         .transpose()?;
     let (_, gpu, queue) = headless_device()?;
     let renderer = Renderer::new(gpu, queue, width, height);
-    let engine = Engine::start(capture, input.opener(), renderer, segment, sink);
+    let engine = Engine::start(
+        capture,
+        input.opener(),
+        renderer,
+        segment,
+        sink,
+        Some(snap_input(&models.models)?),
+    );
     phantom_ui::run(engine, device).map_err(|e| anyhow::anyhow!("window: {e}"))
 }
 
@@ -310,6 +339,7 @@ fn benchmark(input: InputArgs, models: ModelArgs, seconds: u64) -> Result<()> {
         Renderer::new(device, queue, width, height),
         segmenter(&models.models)?,
         Some(phantom_output::discard(width, height)),
+        Some(snap_input(&models.models)?),
     );
     let measure = |name: &str| {
         // Let the first frames through, so start-up is not counted.
@@ -325,8 +355,12 @@ fn benchmark(input: InputArgs, models: ModelArgs, seconds: u64) -> Result<()> {
         print_timings("person mask", status.timings.segment);
         print_timings("GPU submit (does not wait)", status.timings.submit);
         print_timings("capture stamp to output written", status.timings.latency);
+        print_timings("hand tracking", status.timings.hand);
     };
     measure("whole pipeline, visible");
+    engine.send(Action::SetArmed(true));
+    measure("whole pipeline, visible, snaps armed");
+    engine.send(Action::SetArmed(false));
     // Timing needs some room picture, not a clean one, so a person in view is fine.
     engine.send(Action::Calibrate { ignore_person: true });
     let start = Instant::now();
@@ -338,6 +372,8 @@ fn benchmark(input: InputArgs, models: ModelArgs, seconds: u64) -> Result<()> {
         measure("whole pipeline, hidden, room only (latency excludes the camera)");
         engine.send(Action::SetLiveBackground(true));
         measure("whole pipeline, hidden, live background");
+        engine.send(Action::SetArmed(true));
+        measure("whole pipeline, hidden, live background, snaps armed");
     } else {
         println!(
             "whole pipeline, hidden: NOT RUN: {}",
@@ -352,7 +388,7 @@ fn benchmark(input: InputArgs, models: ModelArgs, seconds: u64) -> Result<()> {
     }
     drop(engine);
 
-    println!("hand tracking alone (not in the pipeline yet), {seconds} s:");
+    println!("hand models alone, {seconds} s:");
     let capture = input.start()?;
     let mut palms = HandDetector::open(&models.models)?;
     let mut hands = HandLandmarker::open(&models.models)?;
@@ -413,6 +449,53 @@ fn mic(seconds: u64) -> Result<()> {
     Ok(())
 }
 
+fn snaps(input: InputArgs, models: ModelArgs, seconds: u64) -> Result<()> {
+    let capture = input.start()?;
+    let mut tracker = HandTracker::open(&models.models)?;
+    let mut ears = Ears::open_default()?;
+    let mut detector = SnapDetector::new(Settings::default());
+    println!("snap in view of the camera for {seconds} s; gap and reach are in palm lengths");
+    let (start, mut frames, mut hands, mut sounds, mut found) = (Instant::now(), 0, 0, 0, 0);
+    let seconds_at = |at: Instant| at.saturating_duration_since(start).as_secs_f32();
+    let mut phase = detector.phase();
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let mut snaps = Vec::new();
+        for s in ears.listen()? {
+            sounds += 1;
+            println!("  {:6.2} s  sound, peak {:.2}", seconds_at(s.onset), s.peak);
+            snaps.extend(detector.sound(s.onset, s.peak));
+        }
+        if let Some(frame) = capture.frames.take(Duration::from_millis(10)) {
+            let hand = tracker.update(&frame)?;
+            let pose = hand.map(|h| Pose::new(&h.landmarks, h.captured_at));
+            frames += 1;
+            hands += pose.is_some() as u32;
+            snaps.extend(detector.hand(pose, frame.captured_at));
+            if let Some(p) = pose.filter(|_| detector.phase() != phase || frames % 15 == 0) {
+                let at = seconds_at(p.at);
+                println!(
+                    "  {at:6.2} s  hand {:?}, gap {:.2}, reach {:.2}",
+                    detector.phase(),
+                    p.gap,
+                    p.reach
+                );
+            }
+            phase = detector.phase();
+        }
+        for snap in snaps {
+            found += 1;
+            println!(
+                "  {:6.2} s  SNAP, gap {:.2}, decided {:.0} ms later",
+                seconds_at(snap.at),
+                snap.gap,
+                snap.at.elapsed().as_secs_f32() * 1000.0
+            );
+        }
+    }
+    println!("{found} snaps, {sounds} sounds, hand seen in {hands} of {frames} frames");
+    Ok(())
+}
+
 fn output_test(path: &str, (width, height): (u32, u32), fps: u32, seconds: Option<u64>) -> Result<()> {
     let mut sink = phantom_output::open(path, width, height, fps)?;
     let (_, device, queue) = headless_device()?;
@@ -445,7 +528,7 @@ fn passthrough(input: InputArgs, path: &str, seconds: Option<u64>) -> Result<()>
     let (_, device, queue) = headless_device()?;
     let renderer = Renderer::new(device, queue, width, height);
     let no_mask: Box<Segment> = Box::new(|_| unreachable!("passthrough never hides"));
-    let engine = Engine::start(capture, input.opener(), renderer, no_mask, Some(sink));
+    let engine = Engine::start(capture, input.opener(), renderer, no_mask, Some(sink), None);
     println!("sending LIVE CAMERA to {path} at {width}x{height}; Ctrl-C stops");
     let start = Instant::now();
     while engine.is_running() && seconds.is_none_or(|s| start.elapsed() < Duration::from_secs(s)) {

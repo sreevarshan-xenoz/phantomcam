@@ -8,7 +8,7 @@ use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 pub use transient::{AudioTransient, TransientDetector};
 
 #[derive(Debug, thiserror::Error)]
@@ -17,6 +17,8 @@ pub enum AudioError {
     NoDevice,
     #[error("microphone: {0}")]
     Device(#[from] cpal::Error),
+    #[error("the microphone stopped")]
+    Stopped,
     #[error("unsupported sample format {0}")]
     Format(cpal::SampleFormat),
 }
@@ -98,6 +100,42 @@ impl Microphone {
 
     pub fn stream_errors(&self) -> u64 {
         self.errors.load(Ordering::Relaxed)
+    }
+}
+
+/// The default microphone with a detector for sharp sounds.
+pub struct Ears {
+    microphone: Microphone,
+    detector: TransientDetector,
+    buffer: Vec<f32>,
+    heard: Instant,
+}
+
+/// Longest wait for audio before the microphone counts as gone.
+const SILENCE_LIMIT: Duration = Duration::from_secs(2);
+
+impl Ears {
+    pub fn open_default() -> Result<Self, AudioError> {
+        let microphone = Microphone::open_default()?;
+        Ok(Self {
+            detector: TransientDetector::new(microphone.sample_rate),
+            microphone,
+            buffer: Vec::new(),
+            heard: Instant::now(),
+        })
+    }
+
+    /// Sharp sounds since the last call.
+    pub fn listen(&mut self) -> Result<Vec<AudioTransient>, AudioError> {
+        let mut found = Vec::new();
+        while let Some(captured_at) = self.microphone.read(&mut self.buffer) {
+            found.extend(self.detector.push(&self.buffer, captured_at));
+            self.heard = Instant::now();
+        }
+        if self.heard.elapsed() > SILENCE_LIMIT {
+            return Err(AudioError::Stopped);
+        }
+        Ok(found)
     }
 }
 

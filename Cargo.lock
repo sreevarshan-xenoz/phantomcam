@@ -2674,6 +2674,7 @@ dependencies = [
  "phantom-audio",
  "phantom-capture",
  "phantom-engine",
+ "phantom-gestures",
  "phantom-output",
  "phantom-render",
  "phantom-ui",
@@ -2693,8 +2694,10 @@ dependencies = [
 name = "phantom-engine"
 version = "0.1.0"
 dependencies = [
+ "phantom-audio",
  "phantom-capture",
  "phantom-core",
+ "phantom-gestures",
  "phantom-output",
  "phantom-render",
  "phantom-vision",

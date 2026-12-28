@@ -1,8 +1,11 @@
 //! Runs capture, segmentation, compositing and output. The GUI and CLI both drive this.
 
 mod gate;
+mod snaps;
 
 pub use gate::View;
+pub use phantom_gestures::{Phase, SnapCalibration};
+pub use snaps::{Listen, OpenListen, SnapInput, Track};
 
 use gate::Gate;
 use phantom_capture::{CaptureError, CaptureThread};
@@ -10,6 +13,7 @@ use phantom_core::{AlphaMask, Frame, Mailbox, join_within};
 use phantom_output::VirtualCameraSink;
 use phantom_render::{Look, Pending, RenderError, Renderer};
 use phantom_vision::{Calibration, CalibrationError, Room, VisionError, expand};
+use snaps::SnapWorker;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -24,6 +28,10 @@ pub enum Command {
     SetBlank(bool),
     /// Allow live pixels that look like the room while hidden. See [`View::live_background`].
     SetLiveBackground(bool),
+    /// Let finger snaps hide and show. Off at start. Does nothing without a [`SnapInput`].
+    SetArmed(bool),
+    /// Start or cancel learning the user's snap.
+    LearnSnaps(bool),
     /// Learn the empty room. `ignore_person` accepts it even if someone seems to be there.
     Calibrate { ignore_person: bool },
     /// Back to plain live video, and try a lost camera again.
@@ -45,6 +53,15 @@ pub struct Status {
     pub output_stuck: bool,
     /// Capture threads stuck in a camera driver.
     pub stuck_cameras: usize,
+    /// A hand is being followed. Only while snaps are in use, like the fields below.
+    pub hand_seen: bool,
+    pub snap_phase: Phase,
+    /// Snaps learned so far, once it has finished listening to the room.
+    pub snaps_learned: Option<usize>,
+    /// Why snaps are judged by movement alone.
+    pub microphone_error: Option<String>,
+    /// Snaps that switched the picture.
+    pub snaps: u64,
     pub frames: u64,
     pub timings: Timings,
 }
@@ -57,6 +74,9 @@ pub struct Timings {
     pub submit: VecDeque<f32>,
     /// From the driver's capture timestamp until the frame was written to the output, if there is one.
     pub latency: VecDeque<f32>,
+    pub hand: VecDeque<f32>,
+    /// From the snap until the view switched.
+    pub snap: VecDeque<f32>,
 }
 
 fn record(samples: &mut VecDeque<f32>, since: Instant) {
@@ -86,6 +106,7 @@ impl Engine {
         renderer: Renderer,
         segment: Box<Segment>,
         sink: Option<Box<dyn VirtualCameraSink>>,
+        snaps: Option<SnapInput>,
     ) -> Self {
         let (commands, inbox) = mpsc::channel();
         let gate = Arc::new(Gate::default());
@@ -102,6 +123,17 @@ impl Engine {
         threads.push(std::thread::spawn(move || {
             deliver(frames, sink, &open_gate, &seen, &shared)
         }));
+        let hands = Arc::new(Mailbox::default());
+        if let Some(input) = snaps {
+            let (frames, status, gate, stop) = (hands.clone(), status.clone(), gate.clone(), stop.clone());
+            let worker = SnapWorker {
+                input,
+                frames,
+                gate,
+                status,
+            };
+            threads.push(std::thread::spawn(move || worker.run(&stop)));
+        }
         let worker = Worker {
             size: capture.size,
             camera: Camera::Open(capture),
@@ -109,6 +141,7 @@ impl Engine {
             renderer,
             segment,
             output,
+            hands,
             status: status.clone(),
             gate: gate.clone(),
             room: None,
@@ -191,7 +224,15 @@ impl Controls {
             }
             Command::SetBlank(blank) => self.gate.change(|v| v.blank = blank),
             Command::SetLiveBackground(on) => self.gate.change(|v| v.live_background = on),
-            Command::Reset => self.gate.change(|v| (v.hidden, v.blank) = (false, false)),
+            Command::SetArmed(on) => self.gate.change(|v| v.armed = on),
+            Command::LearnSnaps(on) => {
+                self.gate.change(|v| v.learning_snaps = on);
+                lock(&self.status).snaps_learned = None;
+            }
+            Command::Reset => {
+                self.gate
+                    .change(|v| (v.hidden, v.blank, v.learning_snaps) = (false, false, false));
+            }
             Command::Calibrate { .. } => {}
         }
         let _ = self.commands.send(command);
@@ -258,6 +299,8 @@ struct Worker {
     renderer: Renderer,
     segment: Box<Segment>,
     output: mpsc::Sender<(u64, Pending)>,
+    /// Frames to look for a hand in.
+    hands: Arc<Mailbox<Frame>>,
     status: Arc<Mutex<Status>>,
     gate: Arc<Gate>,
     room: Option<Room>,
@@ -299,7 +342,7 @@ impl Worker {
                     self.camera = reopen(None, &self.open, 1);
                 }
             }
-            Command::ToggleHidden | Command::SetBlank(_) | Command::SetLiveBackground(_) => {}
+            _ => {}
         }
     }
 
@@ -348,6 +391,9 @@ impl Worker {
         // Read once: if the view changes while this picture is made, the picture is discarded.
         let (view, generation) = self.gate.current();
         self.generation = generation;
+        if let Some(frame) = frame.filter(|_| view.uses_snaps()) {
+            self.hands.put(frame.clone());
+        }
         let blending = view.hidden && view.live_background && !view.blank;
         let mask = match frame {
             Some(frame) if blending || self.calibration.is_some() => self.mask(frame),
@@ -460,8 +506,10 @@ fn reopen(old: Option<Camera>, open: &Arc<OpenCamera>, attempt: u32) -> Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use phantom_audio::{AudioError, AudioTransient};
     use phantom_capture::CaptureSource;
     use phantom_output::OutputError;
+    use phantom_vision::HandObservation;
     use std::sync::atomic::{AtomicU8, AtomicU64};
 
     const SIZE: (u32, u32) = (64, 48);
@@ -519,12 +567,103 @@ mod tests {
         fault: Arc<AtomicU8>,
         delay: Arc<AtomicU64>,
         sent: Arc<Mutex<Vec<Frame>>>,
+        fingers: Arc<Fingers>,
+    }
+
+    /// Plays a hand that slips at a chosen moment, and the sound it makes.
+    #[derive(Default)]
+    struct Fingers {
+        slip: Mutex<Option<Instant>>,
+        sounds: Mutex<Vec<AudioTransient>>,
+        microphone_broken: AtomicBool,
+        microphones_open: AtomicU64,
+    }
+
+    /// Counts as an open microphone until dropped.
+    struct OpenMicrophone(Arc<Fingers>);
+
+    impl Drop for OpenMicrophone {
+        fn drop(&mut self) {
+            self.0.microphones_open.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Fingers {
+        fn input(self: &Arc<Self>) -> SnapInput {
+            let (hand, ears) = (self.clone(), self.clone());
+            SnapInput {
+                track: Box::new(move |frame| Ok(hand.observe(frame))),
+                listen: Box::new(move || {
+                    ears.microphones_open.fetch_add(1, Ordering::SeqCst);
+                    let open = OpenMicrophone(ears.clone());
+                    Ok(Box::new(move || {
+                        if open.0.microphone_broken.load(Ordering::SeqCst) {
+                            return Err(AudioError::NoDevice);
+                        }
+                        let now = Instant::now();
+                        Ok(open
+                            .0
+                            .sounds
+                            .lock()
+                            .unwrap()
+                            .extract_if(.., |s| s.onset <= now)
+                            .collect())
+                    }))
+                }),
+            }
+        }
+
+        fn observe(&self, frame: &Frame) -> Option<HandObservation> {
+            let slip = (*self.slip.lock().unwrap())?;
+            let ms = frame.captured_at.saturating_duration_since(slip).as_secs_f32() * 1000.0;
+            let t = (ms / 30.0).min(1.0);
+            let (gap, reach) = (0.12 + 0.45 * t, 1.5 - 0.6 * t);
+            let mut landmarks = [[0.0; 2]; 21];
+            (landmarks[9], landmarks[12]) = ([0.0, -100.0], [0.0, -100.0 * reach]);
+            landmarks[4] = [100.0 * gap, -100.0 * reach];
+            Some(HandObservation {
+                frame_id: frame.id,
+                captured_at: frame.captured_at,
+                landmarks,
+                confidence: 1.0,
+                right: 1.0,
+            })
+        }
     }
 
     impl Rig {
+        /// Holds the fingers together, then slips. Returns once it must have been noticed.
+        fn snap(&self, with_sound: bool) {
+            let slip = Instant::now() + Duration::from_millis(300);
+            *self.fingers.slip.lock().unwrap() = Some(slip);
+            if with_sound {
+                let onset = slip + Duration::from_millis(7);
+                let sound = AudioTransient {
+                    onset,
+                    peak: 0.4,
+                    duration_ms: 5.0,
+                    high_ratio: 0.8,
+                    clipped: false,
+                };
+                self.fingers.sounds.lock().unwrap().push(sound);
+            }
+            std::thread::sleep(Duration::from_millis(600));
+        }
+
+        /// Longer than the pause needed between snaps.
+        fn rest(&self) {
+            *self.fingers.slip.lock().unwrap() = None;
+            std::thread::sleep(Duration::from_millis(900));
+        }
+
+        fn hidden(&self) -> bool {
+            self.engine.status().view.hidden
+        }
+
         fn new() -> Self {
             let (scene, fault) = (Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0)));
             let (sent, delay) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
+            let fingers = Arc::new(Fingers::default());
             let camera = scene.clone();
             let open = move || {
                 let scene = camera.clone();
@@ -558,8 +697,10 @@ mod tests {
                 Renderer::new(device, queue, SIZE.0, SIZE.1),
                 Box::new(segment),
                 Some(Box::new(sink)),
+                Some(fingers.input()),
             );
             Self {
+                fingers,
                 engine,
                 scene,
                 fault,
@@ -615,6 +756,7 @@ mod tests {
     #[ignore = "needs a hardware GPU"]
     fn no_visible_frame_is_sent_from_the_moment_of_hiding_or_blanking() {
         let rig = Rig::with_person();
+        let mut slowest = Duration::ZERO;
         for round in 0..60 {
             // From an instant output to one slower than the camera, so pictures pile up.
             rig.delay.store([0, 3, 12, 30][round % 4], Ordering::SeqCst);
@@ -629,6 +771,9 @@ mod tests {
             rig.engine.send(private);
             rig.take();
             // From here on, every single picture counts.
+            let start = Instant::now();
+            rig.until("a private picture", |_| !rig.sent.lock().unwrap().is_empty());
+            slowest = slowest.max(start.elapsed());
             let frames = rig.wait(150);
             let slate = |f: &Frame| f.rgba.as_chunks::<4>().0.iter().all(|p| p == &f.rgba[..4]);
             let safe = |f: &Frame| {
@@ -645,6 +790,8 @@ mod tests {
             );
             rig.engine.send(Command::Reset);
         }
+        // Until then the call still shows the last visible picture. Normally under 35 ms.
+        assert!(slowest < Duration::from_millis(500), "{slowest:?}");
     }
 
     #[test]
@@ -758,5 +905,87 @@ mod tests {
         let status = rig.engine.status();
         assert_eq!(status.stuck_cameras, 0);
         assert!(status.view.hidden && !rig.take().iter().any(shows_person));
+    }
+
+    #[test]
+    #[ignore = "needs a hardware GPU"]
+    fn snaps_hide_and_show_only_while_armed() {
+        let rig = Rig::with_person();
+        rig.snap(true);
+        assert!(!rig.hidden(), "not armed");
+        assert_eq!(
+            rig.fingers.microphones_open.load(Ordering::SeqCst),
+            0,
+            "the microphone is open while disarmed"
+        );
+
+        rig.engine.send(Command::SetArmed(true));
+        rig.rest();
+        rig.snap(true);
+        assert!(rig.hidden());
+        rig.take();
+        rig.rest();
+        let frames = rig.take();
+        assert!(!frames.is_empty() && !frames.iter().any(shows_person));
+        rig.snap(false);
+        assert!(rig.hidden(), "a silent movement must not reveal anyone");
+        rig.rest();
+        rig.snap(true);
+        assert!(!rig.hidden());
+
+        // Buttons keep working, and blanking keeps snaps out.
+        rig.rest();
+        rig.engine.send(Command::ToggleHidden);
+        rig.engine.send(Command::SetBlank(true));
+        rig.rest();
+        rig.snap(true);
+        assert!(rig.hidden() && rig.engine.status().snaps == 2);
+
+        rig.engine.send(Command::SetArmed(false));
+        rig.engine.send(Command::Reset);
+        rig.rest();
+        rig.snap(true);
+        assert!(!rig.hidden());
+        assert_eq!(
+            rig.fingers.microphones_open.load(Ordering::SeqCst),
+            0,
+            "the microphone was not released"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a hardware GPU"]
+    fn losing_the_microphone_leaves_clear_movements_and_buttons() {
+        let rig = Rig::with_person();
+        rig.engine.send(Command::SetArmed(true));
+        rig.rest();
+        rig.fingers.microphone_broken.store(true, Ordering::SeqCst);
+        rig.until("microphone loss", |s| s.microphone_error.is_some());
+        rig.snap(false);
+        assert!(rig.hidden());
+        rig.engine.send(Command::ToggleHidden);
+        assert!(!rig.hidden());
+    }
+
+    #[test]
+    #[ignore = "needs a hardware GPU"]
+    fn learning_snaps_switches_nothing() {
+        let rig = Rig::with_person();
+        rig.engine.send(Command::SetArmed(true));
+        rig.engine.send(Command::LearnSnaps(true));
+        rig.until("listening", |s| s.snaps_learned == Some(0));
+        for n in 1..=SnapCalibration::SNAPS {
+            rig.snap(true);
+            let status = rig.engine.status();
+            assert!(!status.view.hidden);
+            assert_eq!(
+                status.view.learning_snaps,
+                n < SnapCalibration::SNAPS,
+                "snap {n}: {status:?}"
+            );
+            rig.rest();
+        }
+        rig.snap(true);
+        assert!(rig.hidden(), "learned settings must work");
     }
 }

@@ -119,6 +119,8 @@ impl SnapDetector {
         if peak < self.settings.min_peak || self.resting.is_some_and(|until| at < until) {
             return None;
         }
+        // Pruned here too, in case no video arrives.
+        self.sounds.retain(|s| at.saturating_duration_since(s.0) < MEMORY);
         self.sounds.push_back((at, peak));
         self.detect()
     }

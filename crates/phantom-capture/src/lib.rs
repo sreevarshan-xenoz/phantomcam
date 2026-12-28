@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn stuck_cameras_do_not_hang_and_cannot_pile_up() {
         static STUCK: Stuck = Stuck(Mutex::new(Vec::new()));
-        struct Blocked(Arc<AtomicBool>);
+        struct Blocked(Arc<AtomicBool>, Arc<AtomicBool>);
         impl CaptureSource for Blocked {
             fn describe(&self) -> String {
                 "blocked".into()
@@ -356,6 +356,7 @@ mod tests {
                 (2, 2)
             }
             fn next_frame(&mut self) -> Result<Frame, CaptureError> {
+                self.1.store(true, Ordering::SeqCst);
                 while !self.0.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -364,8 +365,14 @@ mod tests {
         }
         let release = Arc::new(AtomicBool::new(false));
         let start = || {
-            let release = release.clone();
-            CaptureThread::start_in(&STUCK, || Ok(Blocked(release)))
+            let (release, reading) = (release.clone(), Arc::new(AtomicBool::new(false)));
+            let entered = reading.clone();
+            let capture = CaptureThread::start_in(&STUCK, || Ok(Blocked(release, entered)))?;
+            // A thread stopped before its first read would simply exit.
+            while !reading.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            Ok::<_, CaptureError>(capture)
         };
         let began = Instant::now();
         assert!(matches!(start().unwrap().stop(), Err(CaptureError::Stalled)));

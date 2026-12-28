@@ -12,6 +12,7 @@ clap.workspace = true
 phantom-audio.workspace = true
 phantom-capture.workspace = true
 phantom-engine.workspace = true
+phantom-gestures.workspace = true
 phantom-output.workspace = true
 phantom-render.workspace = true
 phantom-ui.workspace = true

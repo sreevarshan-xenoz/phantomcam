@@ -20,13 +20,19 @@
 | Hidden video, default | Exactly the stored room picture; nothing from the camera is used | The only version that can be called private |
 | Hidden video, live background | Optional. A live pixel is shown only where it already nearly matches the room | Livelier, but **not private**: someone dressed like the wall could be faintly visible. Labelled that way in the app |
 | Switching to hidden or blank | Pictures carry the generation of the view they were made for, checked just before writing. The switch also waits up to 50 ms for a write in progress | Once the switch returns, no older picture starts to go out. A picture already handed over can still be on screen in the call until the next one |
+| What counts as a snap | Thumb and middle finger together, a release within 120 ms without the middle finger stretching, and a sharp sound within 100 ms of it | Sound alone never counts, nor does movement alone while there is a microphone. All thresholds are starting points, not yet measured on real snaps |
+| Snaps without a microphone | Movement alone, with stricter rules, and a warning in the window | Less reliable, but the buttons always work |
+| When snaps are ignored | Off by default. Also ignored when blanked, while learning, for 500 ms after any other change, and 800 ms after a snap | While hidden, a false snap would reveal someone |
+| Snap calibration | 3 s of room sound, then 6 snaps. Sets the contact distance and the quietest sound. Forgotten on exit | The two things that vary most. Saving settings comes later |
+| Microphone and hand tracking | On their own thread, running only while snaps are in use | Slow tracking cannot hold up video, and the microphone is closed otherwise |
+| GPU instance | One for the whole process, never dropped | Creating several at once crashed inside the Vulkan loader (seen in tests running in parallel) |
 | Unread GPU pictures | Always waited for before their buffer is released | Unmapping while another thread completes the mapping is a fatal error in wgpu 30; it crashed about 1 test run in 5 |
 | Stuck camera threads | At most 3, shown in the window, then new opens are refused | A thread stuck in a driver cannot be killed and may keep the camera busy |
 | Lost audio | A gap over 20 ms restarts detection | Joining the pieces would invent a click and shift timestamps |
 | Mask timing | Segment, then composite the same frame, on one thread | A late mask leaks a moving person. Only the live background needs a mask; it costs about 23 ms on the test laptop |
 | Readback | Three buffers, waited for on the output thread | The render thread no longer waits for the GPU. When all are busy that frame is skipped |
 | Lost camera | While hidden or blanked the output stays safe; live video becomes a slate after 1 s | Never falls back to raw video |
-| Crates | `phantom-gestures` and `phantom-effects` not created | They get created when there is code for them |
+| Crates | `phantom-effects` not created | It gets created when there is code for it |
 | Fixture photos | Downloaded, never committed | They show real people. Hashes and reference numbers are committed |
 
 ## Findings
