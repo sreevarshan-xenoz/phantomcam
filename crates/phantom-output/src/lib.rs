@@ -24,6 +24,8 @@ pub trait VirtualCameraSink {
 }
 
 /// Writes YUYV frames to `W`. The device is one `W`; tests use a `Vec`.
+// Only Linux has a backend that uses this so far; its tests run everywhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct YuyvWriter<W> {
     writer: W,
     size: (u32, u32),
