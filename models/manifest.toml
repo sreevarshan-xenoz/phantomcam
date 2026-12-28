@@ -1,0 +1,31 @@
+# Checked against the file and the loaded model every time a model is opened.
+
+[[model]]
+id = "palm"
+file = "palm_detection_mediapipe_2023feb.onnx"
+source = "https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/palm_detection_mediapipe/palm_detection_mediapipe_2023feb.onnx"
+license = "Apache-2.0"
+bytes = 3905734
+sha256 = "78ff51c38496b7fc8b8ebdb6cc8c1abb02fa6c38427c6848254cdaba57fcce7c"
+input = { name = "input_1", shape = [1, 192, 192, 3] }
+outputs = [{ name = "Identity", shape = [1, 2016, 18] }, { name = "Identity_1", shape = [1, 2016, 1] }]
+
+[[model]]
+id = "hand"
+file = "handpose_estimation_mediapipe_2023feb.onnx"
+source = "https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/handpose_estimation_mediapipe/handpose_estimation_mediapipe_2023feb.onnx"
+license = "Apache-2.0"
+bytes = 4099621
+sha256 = "db0898ae717b76b075d9bf563af315b29562e11f8df5027a1ef07b02bef6d81c"
+input = { name = "input_1", shape = [1, 224, 224, 3] }
+outputs = [{ name = "Identity", shape = [1, 63] }, { name = "Identity_1", shape = [1, 1] }, { name = "Identity_2", shape = [1, 1] }, { name = "Identity_3", shape = [1, 63] }]
+
+[[model]]
+id = "person"
+file = "human_segmentation_pphumanseg_2023mar.onnx"
+source = "https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/human_segmentation_pphumanseg/human_segmentation_pphumanseg_2023mar.onnx"
+license = "Apache-2.0"
+bytes = 6163938
+sha256 = "552d8a984054e59b5d773d24b9b12022b22046ceb2bbc4c9aaeaceb36a9ddf24"
+input = { name = "x", shape = [1, 3, 192, 192] }
+outputs = [{ name = "save_infer_model/scale_0.tmp_1", shape = [1, 2, 192, 192] }]

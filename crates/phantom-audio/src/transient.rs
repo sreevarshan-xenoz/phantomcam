@@ -1,0 +1,206 @@
+use rustfft::{Fft, FftPlanner, num_complex::Complex};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioTransient {
+    /// Sample index of the onset, counted from the start of the stream.
+    pub onset_sample: u64,
+    pub peak: f32,
+    pub duration_ms: f32,
+    /// Share of spectral energy above 1.5 kHz; snaps are bright, thumps are not.
+    pub high_ratio: f32,
+    pub clipped: bool,
+}
+
+struct Event {
+    start_hop: u64,
+    peak: f32,
+    high_ratio: f32,
+}
+
+/// Finds short, bright, sudden sounds: 20 ms windows every 10 ms, compared
+/// with an adaptive noise floor. Thresholds are starting points for Phase 2 tuning.
+pub struct TransientDetector {
+    hop: usize,
+    window: Vec<f32>,
+    pending: Vec<f32>,
+    hops: u64,
+    noise_floor: f32,
+    event: Option<Event>,
+    fft: Arc<dyn Fft<f32>>,
+    high_bin: usize,
+}
+
+const WARMUP_HOPS: u64 = 20;
+const ONSET_RATIO: f32 = 6.0;
+const MIN_PEAK: f32 = 0.02;
+const MAX_HOPS: u64 = 10;
+const MIN_HIGH_RATIO: f32 = 0.4;
+
+impl TransientDetector {
+    pub fn new(sample_rate: u32) -> Self {
+        let hop = sample_rate as usize / 100;
+        Self {
+            hop,
+            window: vec![0.0; hop * 2],
+            pending: Vec::new(),
+            hops: 0,
+            noise_floor: 0.0,
+            event: None,
+            fft: FftPlanner::new().plan_fft_forward(hop * 2),
+            // Bins are 50 Hz apart because the window is 20 ms.
+            high_bin: 1500 / 50,
+        }
+    }
+
+    pub fn push(&mut self, samples: &[f32]) -> Vec<AudioTransient> {
+        self.pending.extend_from_slice(samples);
+        let mut found = Vec::new();
+        let pending = std::mem::take(&mut self.pending);
+        let mut hops = pending.chunks_exact(self.hop);
+        for hop in &mut hops {
+            found.extend(self.process(hop));
+        }
+        self.pending = hops.remainder().to_vec();
+        found
+    }
+
+    fn process(&mut self, hop: &[f32]) -> Option<AudioTransient> {
+        self.window.copy_within(self.hop.., 0);
+        self.window[self.hop..].copy_from_slice(hop);
+        let index = self.hops;
+        self.hops += 1;
+        let rms = (hop.iter().map(|s| s * s).sum::<f32>() / hop.len() as f32).sqrt();
+        let peak = hop.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+
+        if index < WARMUP_HOPS {
+            self.noise_floor = self.noise_floor.max(rms);
+            return None;
+        }
+        let threshold = self.noise_floor.max(1e-4) * ONSET_RATIO;
+        let loud = rms > threshold;
+        match &mut self.event {
+            None if loud && peak > MIN_PEAK => {
+                let high_ratio = self.high_ratio();
+                self.event = Some(Event {
+                    start_hop: index,
+                    peak,
+                    high_ratio,
+                });
+                None
+            }
+            None => {
+                // Rises slowly, falls quickly, so one click does not raise the floor.
+                let rate = if rms > self.noise_floor { 0.02 } else { 0.2 };
+                self.noise_floor += (rms - self.noise_floor) * rate;
+                None
+            }
+            Some(event) if loud => {
+                event.peak = event.peak.max(peak);
+                if index - event.start_hop > MAX_HOPS {
+                    // Sustained sound: adapt so steady noise stops counting as loud.
+                    self.noise_floor += (rms - self.noise_floor) * 0.02;
+                }
+                None
+            }
+            Some(_) => {
+                let event = self.event.take()?;
+                let hops = index - event.start_hop;
+                (hops <= MAX_HOPS && event.high_ratio >= MIN_HIGH_RATIO).then(|| AudioTransient {
+                    onset_sample: event.start_hop * self.hop as u64,
+                    peak: event.peak,
+                    duration_ms: hops as f32 * 10.0,
+                    high_ratio: event.high_ratio,
+                    clipped: event.peak >= 0.999,
+                })
+            }
+        }
+    }
+
+    fn high_ratio(&self) -> f32 {
+        let n = self.window.len() as f32;
+        let mut spectrum: Vec<_> = self
+            .window
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Complex::new(s * (std::f32::consts::PI * i as f32 / n).sin().powi(2), 0.0))
+            .collect();
+        self.fft.process(&mut spectrum);
+        let energy = |bins: &[Complex<f32>]| bins.iter().map(|c| c.norm_sqr()).sum::<f32>();
+        // Skip DC and mains hum.
+        let half = &spectrum[2..self.window.len() / 2];
+        energy(&half[self.high_bin - 2..]) / energy(half).max(f32::MIN_POSITIVE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: usize = 48_000;
+
+    fn noise(len: usize, level: f32, mut seed: u32) -> Vec<f32> {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as f32 / u32::MAX as f32 * 2.0 - 1.0) * level
+            })
+            .collect()
+    }
+
+    fn add(track: &mut [f32], at_ms: usize, sound: impl Iterator<Item = f32>) {
+        for (t, s) in track[at_ms * RATE / 1000..].iter_mut().zip(sound) {
+            *t += s;
+        }
+    }
+
+    fn click(level: f32) -> impl Iterator<Item = f32> {
+        noise(RATE / 50, level, 7)
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| s * (-(i as f32) / 200.0).exp())
+    }
+
+    fn tone(hz: f32, ms: usize, level: f32) -> impl Iterator<Item = f32> {
+        (0..ms * RATE / 1000).map(move |i| (i as f32 / RATE as f32 * hz * std::f32::consts::TAU).sin() * level)
+    }
+
+    /// Feeds uneven chunks, as a real callback would.
+    fn detect(track: &[f32]) -> Vec<AudioTransient> {
+        let mut d = TransientDetector::new(RATE as u32);
+        track.chunks(333).flat_map(|c| d.push(c)).collect()
+    }
+
+    #[test]
+    fn finds_each_click_at_the_right_time() {
+        let mut track = noise(RATE * 3, 0.002, 1);
+        add(&mut track, 1000, click(0.6));
+        add(&mut track, 2005, click(0.6));
+        let found = detect(&track);
+        assert_eq!(found.len(), 2, "{found:?}");
+        for (t, ms) in found.iter().zip([1000.0, 2005.0]) {
+            assert!((t.onset_sample as f32 / 48.0 - ms).abs() <= 10.0, "{t:?}");
+            assert!(t.high_ratio > 0.4 && t.duration_ms <= 50.0 && !t.clipped);
+        }
+    }
+
+    #[test]
+    fn ignores_silence_steady_noise_thumps_and_long_sounds() {
+        assert!(detect(&vec![0.0; RATE]).is_empty());
+        assert!(detect(&noise(RATE * 2, 0.2, 3)).is_empty());
+        let mut thump = noise(RATE * 2, 0.002, 1);
+        add(&mut thump, 1000, tone(90.0, 50, 0.6));
+        assert!(detect(&thump).is_empty());
+        let mut whistle = noise(RATE * 3, 0.002, 1);
+        add(&mut whistle, 1000, tone(3000.0, 800, 0.5));
+        assert!(detect(&whistle).is_empty());
+    }
+
+    #[test]
+    fn flags_clipping() {
+        let mut track = noise(RATE * 2, 0.002, 1);
+        add(&mut track, 1000, click(3.0));
+        track.iter_mut().for_each(|s| *s = s.clamp(-1.0, 1.0));
+        assert!(detect(&track)[0].clipped);
+    }
+}

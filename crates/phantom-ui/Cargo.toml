@@ -1,0 +1,12 @@
+[package]
+name = "phantom-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+eframe.workspace = true
+phantom-capture.workspace = true
+phantom-core.workspace = true
+phantom-render.workspace = true
