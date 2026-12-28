@@ -2,7 +2,8 @@
 
 | Topic | Decision | Why |
 |---|---|---|
-| wgpu 30.0.2, not 31 | Follow eframe/egui-wgpu 0.38.1 | It depends on wgpu 30, and the preview must share one device with the renderer |
+| wgpu 30.0.2, not 31 | Follow eframe/egui-wgpu 0.38.1 | It depends on wgpu 30; one version keeps the build smaller |
+| Separate GPU device for the engine | Changed from the plan's shared device | wgpu cannot configure a window while another thread submits to the same device, so the app crashed on start and could on any resize. The preview uploads the frame already read back for the output |
 | Rust 1.100.0 | Pinned in `rust-toolchain.toml` | Current stable; eframe needs at least 1.95 |
 | nokhwa 0.10.11 | Kept, native input only | Works on the test camera. JPEG decoding is `zune-jpeg`, which avoids nokhwa's C decoder |
 | ort 2.0.0-rc.15 | Exact pin, CPU provider | No stable 2.x exists and the API changes between candidates |

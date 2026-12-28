@@ -164,17 +164,10 @@ fn app(input: InputArgs, models: ModelArgs, device: Option<String>) -> Result<()
         .as_ref()
         .map(|path| phantom_output::open(path, width, height, input.fps))
         .transpose()?;
-    let open = input.opener();
-    phantom_ui::run(device, move |gpu| {
-        let renderer = Renderer::new(gpu.device, gpu.queue, width, height);
-        let view = renderer.output_view();
-        Ok((
-            Engine::start(capture, open, renderer, segment, sink),
-            view,
-            (width, height),
-        ))
-    })
-    .map_err(|e| anyhow::anyhow!("window: {e}"))
+    let (_, gpu, queue) = headless_device()?;
+    let renderer = Renderer::new(gpu, queue, width, height);
+    let engine = Engine::start(capture, input.opener(), renderer, segment, sink);
+    phantom_ui::run(engine, device).map_err(|e| anyhow::anyhow!("window: {e}"))
 }
 
 fn doctor(args: ModelArgs) -> Result<()> {
@@ -429,7 +422,7 @@ fn output_test(path: &str, (width, height): (u32, u32), fps: u32, seconds: Optio
         let look = Look::TestPattern {
             seconds: start.elapsed().as_secs_f32(),
         };
-        if let Some(pending) = renderer.compose(look, true)? {
+        if let Some(pending) = renderer.compose(look)? {
             sink.send(&pending.wait()?)?;
             frames += 1;
         }

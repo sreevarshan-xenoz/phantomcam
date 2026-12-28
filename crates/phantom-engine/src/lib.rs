@@ -1,7 +1,7 @@
 //! Runs capture, segmentation, compositing and output. The GUI and CLI both drive this.
 
 use phantom_capture::{CaptureError, CaptureThread};
-use phantom_core::{AlphaMask, Frame};
+use phantom_core::{AlphaMask, Frame, Mailbox};
 use phantom_output::VirtualCameraSink;
 use phantom_render::{Look, Pending, RenderError, Renderer};
 use phantom_vision::{Calibration, CalibrationError, Room, VisionError, expand};
@@ -46,7 +46,7 @@ pub struct Timings {
     pub segment: VecDeque<f32>,
     /// Handing work to the GPU, without waiting for it.
     pub submit: VecDeque<f32>,
-    /// From the driver's capture timestamp until the frame was written to the output.
+    /// From the driver's capture timestamp until the frame was written to the output, if there is one.
     pub latency: VecDeque<f32>,
 }
 
@@ -61,6 +61,8 @@ pub type OpenCamera = dyn Fn() -> Result<CaptureThread, CaptureError> + Send + S
 pub type Segment = dyn FnMut(&Frame) -> Result<AlphaMask, VisionError> + Send;
 
 pub struct Engine {
+    /// Processed frames, exactly as sent to the output, for a local preview.
+    pub preview: Arc<Mailbox<Frame>>,
     commands: mpsc::Sender<Command>,
     status: Arc<Mutex<Status>>,
     stop: Arc<AtomicBool>,
@@ -84,13 +86,11 @@ impl Engine {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
-        let output = sink.map(|sink| {
-            // Unbounded, but the renderer's fixed set of readback buffers limits what is in it.
-            let (tx, rx) = mpsc::channel();
-            let status = status.clone();
-            threads.push(std::thread::spawn(move || write_output(rx, sink, &status)));
-            tx
-        });
+        let preview = Arc::new(Mailbox::default());
+        // Unbounded, but the renderer's fixed set of readback buffers limits what is in it.
+        let (output, frames) = mpsc::channel();
+        let (seen, shared) = (preview.clone(), status.clone());
+        threads.push(std::thread::spawn(move || deliver(frames, sink, &seen, &shared)));
         let worker = Worker {
             size: capture.size,
             camera: Camera::Open(capture),
@@ -109,6 +109,7 @@ impl Engine {
         let stopping = stop.clone();
         threads.push(std::thread::spawn(move || worker.run(&inbox, &stopping)));
         Self {
+            preview,
             commands,
             status,
             stop,
@@ -147,19 +148,27 @@ fn lock(status: &Mutex<Status>) -> MutexGuard<'_, Status> {
     status.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn write_output(frames: mpsc::Receiver<Pending>, mut sink: Box<dyn VirtualCameraSink>, status: &Mutex<Status>) {
+fn deliver(
+    frames: mpsc::Receiver<Pending>,
+    mut sink: Option<Box<dyn VirtualCameraSink>>,
+    preview: &Mailbox<Frame>,
+    status: &Mutex<Status>,
+) {
     for pending in frames {
-        let result = pending.wait().map_err(|e| e.to_string()).and_then(|frame| {
-            sink.send(&frame).map_err(|e| e.to_string())?;
-            Ok(frame.captured_at)
-        });
-        match result {
-            Ok(captured_at) => record(&mut lock(status).timings.latency, captured_at),
+        let frame = match pending.wait() {
+            Ok(frame) => frame,
             Err(e) => {
-                lock(status).output_error = Some(e);
-                return;
+                let mut status = lock(status);
+                status.message = Some(e.to_string());
+                continue;
             }
+        };
+        if let Some(Err(e)) = sink.as_mut().map(|s| s.send(&frame)) {
+            lock(status).output_error = Some(e.to_string());
+            sink = None;
         }
+        record(&mut lock(status).timings.latency, frame.captured_at);
+        preview.put(frame);
     }
 }
 
@@ -187,7 +196,7 @@ struct Worker {
     open: Arc<OpenCamera>,
     renderer: Renderer,
     segment: Box<Segment>,
-    output: Option<mpsc::Sender<Pending>>,
+    output: mpsc::Sender<Pending>,
     status: Arc<Mutex<Status>>,
     room: Option<Room>,
     calibration: Option<Calibration>,
@@ -306,11 +315,10 @@ impl Worker {
             }
         };
         let start = Instant::now();
-        let pending = self.renderer.compose(look, self.output.is_some())?;
+        let pending = self.renderer.compose(look)?;
         record(&mut lock(&self.status).timings.submit, start);
-        if let (Some(output), Some(pending)) = (&self.output, pending) {
-            // Fails only after the output stopped, which it reports itself.
-            let _ = output.send(pending);
+        if let Some(pending) = pending {
+            let _ = self.output.send(pending);
         }
         Ok(())
     }

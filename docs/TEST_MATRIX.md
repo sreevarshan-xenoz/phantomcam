@@ -19,7 +19,7 @@ PASS means it ran and was checked. CI covers only the automated, non-hardware ro
 |---|---|---|---|
 | Camera 720p30 capture | PASS | NOT RUN | NOT RUN |
 | Camera released and reopened | PASS | NOT RUN | NOT RUN |
-| App window | PASS, synthetic input | NOT RUN | NOT RUN |
+| App window, 11 resizes | PASS, synthetic input | NOT RUN | NOT RUN |
 | Microphone capture | PASS | NOT RUN | NOT RUN |
 | Microphone shared with another app | PASS, `parec` | NOT RUN | NOT RUN |
 | Real person hidden in a real room | NOT RUN | NOT RUN | NOT RUN |

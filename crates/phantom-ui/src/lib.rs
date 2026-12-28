@@ -4,38 +4,21 @@ use eframe::egui;
 use phantom_engine::{Command, Engine, Status};
 use std::time::{Duration, Instant};
 
-/// The GPU the window runs on. The engine uses the same one, so the preview needs no readback.
-pub struct Gpu {
-    pub device: eframe::wgpu::Device,
-    pub queue: eframe::wgpu::Queue,
-}
-
-/// Opens the window. `start` builds the engine and returns the picture to show with
-/// its size. `broadcasting_to` names the virtual camera in use, if any.
-pub fn run(
-    broadcasting_to: Option<String>,
-    start: impl FnOnce(Gpu) -> Result<(Engine, eframe::wgpu::TextureView, (u32, u32)), String>,
-) -> eframe::Result {
+/// Opens the window. `broadcasting_to` names the virtual camera in use, if any.
+///
+/// The engine keeps its own GPU device: wgpu cannot configure a window while
+/// another thread submits work to the same device, and crashes on resize.
+pub fn run(engine: Engine, broadcasting_to: Option<String>) -> eframe::Result {
     eframe::run_native(
         "PhantomCam",
         eframe::NativeOptions {
             renderer: eframe::Renderer::Wgpu,
             ..Default::default()
         },
-        Box::new(|cc| {
-            let gpu = cc.wgpu_render_state.as_ref().ok_or("no GPU renderer")?;
-            let (engine, view, size) = start(Gpu {
-                device: gpu.device.clone(),
-                queue: gpu.queue.clone(),
-            })?;
-            let texture =
-                gpu.renderer
-                    .write()
-                    .register_native_texture(&gpu.device, &view, eframe::wgpu::FilterMode::Linear);
+        Box::new(|_| {
             Ok(Box::new(App {
                 engine,
-                texture,
-                size,
+                picture: None,
                 broadcasting_to,
                 countdown: None,
                 fps: (Instant::now(), 0, 0.0),
@@ -46,8 +29,7 @@ pub fn run(
 
 struct App {
     engine: Engine,
-    texture: egui::TextureId,
-    size: (u32, u32),
+    picture: Option<egui::TextureHandle>,
     broadcasting_to: Option<String>,
     /// When calibration starts, giving the user time to leave the picture.
     countdown: Option<Instant>,
@@ -114,6 +96,15 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let status = self.engine.status();
+        if let Some(frame) = self.engine.preview.take(Duration::ZERO) {
+            let size = [frame.width as usize, frame.height as usize];
+            // Always opaque, so premultiplied is the same thing and quicker.
+            let image = egui::ColorImage::from_rgba_premultiplied(size, &frame.rgba);
+            match &mut self.picture {
+                Some(picture) => picture.set(image, egui::TextureOptions::LINEAR),
+                None => self.picture = Some(ui.ctx().load_texture("preview", image, egui::TextureOptions::LINEAR)),
+            }
+        }
         let (since, counted, _) = self.fps;
         if since.elapsed() >= Duration::from_secs(1) {
             let rate = (status.frames - counted) as f32 / since.elapsed().as_secs_f32();
@@ -138,8 +129,9 @@ impl eframe::App for App {
             } else if let Some(message) = &status.message {
                 ui.colored_label(egui::Color32::YELLOW, message);
             }
-            let image = egui::load::SizedTexture::new(self.texture, [self.size.0 as f32, self.size.1 as f32]);
-            ui.add(egui::Image::new(image).shrink_to_fit());
+            if let Some(picture) = &self.picture {
+                ui.add(egui::Image::new(picture).shrink_to_fit());
+            }
         });
         ui.request_repaint_after(Duration::from_millis(16));
     }

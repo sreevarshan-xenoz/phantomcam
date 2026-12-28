@@ -251,11 +251,6 @@ impl Renderer {
         }
     }
 
-    /// The composited frame, for showing in a UI that shares this device.
-    pub fn output_view(&self) -> wgpu::TextureView {
-        self.output.create_view(&Default::default())
-    }
-
     /// Stores the picture of the empty room.
     pub fn set_room(&mut self, room: &Frame) -> Result<(), RenderError> {
         self.upload(&self.room, room)?;
@@ -263,9 +258,9 @@ impl Renderer {
         Ok(())
     }
 
-    /// Composites into the output texture. With `read`, also starts copying the
-    /// result back, unless every readback buffer is still busy.
-    pub fn compose(&self, look: Look, read: bool) -> Result<Option<Pending>, RenderError> {
+    /// Composites one picture and starts copying it back. Returns `None`, skipping
+    /// the picture, if every readback buffer is still busy.
+    pub fn compose(&self, look: Look) -> Result<Option<Pending>, RenderError> {
         let (mut gain, mut time) = ([1.0; 3], 0.0);
         let mut source = None;
         let code = match look {
@@ -297,6 +292,9 @@ impl Renderer {
             }
             Look::Hidden { .. } | Look::Slate => 4,
         };
+        let Ok(buffer) = self.free.try_recv() else {
+            return Ok(None);
+        };
         let params = Params {
             gain,
             look: code,
@@ -314,35 +312,33 @@ impl Renderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         }
-        let buffer = if read { self.free.try_recv().ok() } else { None };
-        if let Some(buffer) = &buffer {
-            let layout = wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_row(width)),
-                rows_per_image: None,
-            };
-            encoder.copy_texture_to_buffer(
-                self.output.as_image_copy(),
-                wgpu::TexelCopyBufferInfo { buffer, layout },
-                self.output.size(),
-            );
-        }
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row(width)),
+            rows_per_image: None,
+        };
+        encoder.copy_texture_to_buffer(
+            self.output.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout,
+            },
+            self.output.size(),
+        );
         let submission = self.queue.submit([encoder.finish()]);
-        Ok(buffer.map(|buffer| {
-            let (tx, mapped) = mpsc::channel();
-            buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
-            Pending {
-                device: self.device.clone(),
-                buffer: Some(buffer),
-                mapped,
-                submission,
-                give_back: self.give_back.clone(),
-                size: self.size,
-                id: source.map_or(0, |f| f.id),
-                captured_at: source.map_or_else(Instant::now, |f| f.captured_at),
-            }
+        let (tx, mapped) = mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        Ok(Some(Pending {
+            device: self.device.clone(),
+            buffer: Some(buffer),
+            mapped,
+            submission,
+            give_back: self.give_back.clone(),
+            size: self.size,
+            id: source.map_or(0, |f| f.id),
+            captured_at: source.map_or_else(Instant::now, |f| f.captured_at),
         }))
     }
 
@@ -407,7 +403,7 @@ mod tests {
     }
 
     fn show(r: &Renderer, look: Look) -> Vec<u8> {
-        r.compose(look, true).unwrap().unwrap().wait().unwrap().rgba
+        r.compose(look).unwrap().unwrap().wait().unwrap().rgba
     }
 
     fn worst_difference(a: &[u8], b: &[u8]) -> u8 {
@@ -508,16 +504,16 @@ mod tests {
     fn readback_is_bounded_and_buffers_are_reused() {
         let r = renderer(64, 64);
         let mut pending: Vec<_> = (0..READBACKS)
-            .map(|_| r.compose(Look::Slate, true).unwrap().unwrap())
+            .map(|_| r.compose(Look::Slate).unwrap().unwrap())
             .collect();
-        assert!(r.compose(Look::Slate, true).unwrap().is_none());
+        assert!(r.compose(Look::Slate).unwrap().is_none());
         // Dropped without waiting, as at shutdown.
         drop(pending.pop());
-        assert!(r.compose(Look::Slate, true).unwrap().unwrap().wait().is_ok());
+        assert!(r.compose(Look::Slate).unwrap().unwrap().wait().is_ok());
         for p in pending {
             p.wait().unwrap();
         }
-        assert!(r.compose(Look::Live(&noise(1, 32, 64, 1)), true).is_err());
+        assert!(r.compose(Look::Live(&noise(1, 32, 64, 1))).is_err());
         let bars = |seconds| show(&r, Look::TestPattern { seconds });
         assert!(bars(0.0) != bars(0.5));
     }

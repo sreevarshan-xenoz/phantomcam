@@ -9,7 +9,7 @@ is supported yet: nothing has been seen in Discord on either OS.
 - [x] Camera enumeration, negotiation, timestamped capture (Linux)
 - [x] Camera release and reopen (Linux)
 - [x] wgpu compute pass and readback on a real GPU; software renderers refused
-- [x] Preview window sharing one device with the renderer
+- [x] App window, on its own GPU device (see DECISIONS.md); survives repeated resizing
 - [x] Three ONNX models: pinned, hash and tensor checks, outputs compared with upstream
 - [x] Microphone capture; transient detector on synthetic sounds
 - [x] Whole-pipeline timings (see BENCHMARKS.md), on the development machine only
