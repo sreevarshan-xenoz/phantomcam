@@ -38,7 +38,12 @@ impl<W: io::Write> VirtualCameraSink for YuyvWriter<W> {
         if got != self.size {
             return Err(OutputError::Size { got, want: self.size });
         }
-        color::rgba_to_yuyv(&frame.rgba, &mut self.buffer);
+        if !color::rgba_to_yuyv(&frame.rgba, frame.width, frame.height, &mut self.buffer) {
+            return Err(OutputError::Format {
+                width: frame.width,
+                height: frame.height,
+            });
+        }
         // One write is one frame, so a short write cannot be resumed.
         let n = self.writer.write(&self.buffer)?;
         if n != self.buffer.len() {
@@ -116,6 +121,7 @@ mod tests {
             height,
             vec![255; (width * height * 4) as usize],
         )
+        .unwrap()
     }
 
     #[test]
@@ -149,6 +155,17 @@ mod tests {
         };
         assert!(matches!(sink.send(&frame(2, 2)), Err(OutputError::Size { .. })));
         assert!(matches!(sink.send(&frame(4, 2)), Err(OutputError::Write(_))));
+    }
+
+    #[test]
+    fn odd_width_is_an_error_not_garbage() {
+        let mut sink = YuyvWriter {
+            writer: Vec::new(),
+            size: (3, 2),
+            buffer: Vec::new(),
+        };
+        assert!(matches!(sink.send(&frame(3, 2)), Err(OutputError::Format { .. })));
+        assert!(sink.writer.is_empty());
     }
 
     #[cfg(target_os = "linux")]

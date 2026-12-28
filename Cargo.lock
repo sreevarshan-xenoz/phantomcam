@@ -2686,6 +2686,9 @@ dependencies = [
 [[package]]
 name = "phantom-core"
 version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.27",
+]
 
 [[package]]
 name = "phantom-output"

@@ -37,7 +37,7 @@ mod tests {
     #[test]
     fn interpolates_and_pads() {
         let rgba = vec![0, 0, 0, 255, 100, 200, 40, 255];
-        let f = Frame::new(0, std::time::Instant::now(), 2, 1, rgba);
+        let f = Frame::new(0, std::time::Instant::now(), 2, 1, rgba).unwrap();
         assert_eq!(bilinear(&f, 0.5, 0.0), [50.0, 100.0, 20.0]);
         assert_eq!(bilinear(&f, 5.0, 0.0), [0.0; 3]);
         assert_eq!(resized(&f, 3, 0, 4, 1), [100.0, 200.0, 40.0]);

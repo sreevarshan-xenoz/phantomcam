@@ -22,7 +22,7 @@ is supported yet: nothing has been seen in Discord on either OS.
 - [ ] **NOT STARTED** Windows virtual camera backend (`open` returns an error there)
 - [ ] **NOT RUN** Target laptop (Ryzen 7 5800H, RTX 3060)
 - [x] Project license: AGPL-3.0-only
-- [ ] Dependency license and advisory audit
+- [x] Dependency license and advisory audit, enforced in CI (bundled ONNX Runtime notices still to do at packaging)
 
 ## Next: Phase 1
 

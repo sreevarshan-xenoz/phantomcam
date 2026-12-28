@@ -11,6 +11,11 @@
 | Virtual camera format | YUYV, one `write` per frame | The simplest path v4l2loopback supports. Not yet tested with a real consumer |
 | Output safety | Refuse any device whose driver is not `v4l2 loopback` | A wrong path can never write to a physical camera |
 | Frame type | Always tight RGBA8 | One format between stages; others are converted at the edges |
+| Microphone on Arch | cpal's default ALSA route | It already lands in PipeWire and shares the mic: a second recorder ran alongside with 0 dropped samples. The native PipeWire backend would add a dependency for no gain |
+| Clock | Video uses the driver's timestamp, audio the stream's capture time, both as `Instant` | Snap fusion needs one clock. On the test camera the video stamp is the start of exposure |
+| Virtual inputs | Refused by driver (`v4l2 loopback`) on Linux, by name elsewhere | A name can be changed; the driver cannot |
+| Stalled camera | Stop waits 1 s, then abandons the thread | nokhwa has no read timeout, so a dead driver would hang shutdown |
+| Dependency policy | `cargo deny` in CI | Licenses must be AGPL-3.0 compatible; `self_cell` is used under Apache-2.0, not GPL-2.0 |
 | Crates | `phantom-gestures` and `phantom-effects` not created | They get created when there is code for them |
 | Fixture photos | Downloaded, never committed | They show real people. Hashes and reference numbers are committed |
 

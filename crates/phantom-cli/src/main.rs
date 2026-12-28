@@ -347,19 +347,20 @@ fn mic(seconds: u64) -> Result<()> {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(seconds) {
         std::thread::sleep(Duration::from_millis(10));
-        mic.read(&mut buffer);
-        total += buffer.len();
-        peak = buffer.iter().fold(peak, |m, s| m.max(s.abs()));
-        for t in detector.push(&buffer) {
-            count += 1;
-            println!(
-                "  transient at {:.2} s: peak {:.2}, {:.0} ms, high band {:.0}%{}",
-                t.onset_sample as f32 / mic.sample_rate as f32,
-                t.peak,
-                t.duration_ms,
-                t.high_ratio * 100.0,
-                if t.clipped { ", clipped" } else { "" }
-            );
+        while let Some(captured_at) = mic.read(&mut buffer) {
+            total += buffer.len();
+            peak = buffer.iter().fold(peak, |m, s| m.max(s.abs()));
+            for t in detector.push(&buffer, captured_at) {
+                count += 1;
+                println!(
+                    "  transient at {:.2} s: peak {:.2}, {:.0} ms, high band {:.0}%{}",
+                    t.onset.saturating_duration_since(start).as_secs_f32(),
+                    t.peak,
+                    t.duration_ms,
+                    t.high_ratio * 100.0,
+                    if t.clipped { ", clipped" } else { "" }
+                );
+            }
         }
     }
     println!(

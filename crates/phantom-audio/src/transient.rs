@@ -1,10 +1,11 @@
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioTransient {
-    /// Sample index of the onset, counted from the start of the stream.
-    pub onset_sample: u64,
+    /// When the sound began (to within 10 ms), on the same clock as video frames.
+    pub onset: Instant,
     pub peak: f32,
     pub duration_ms: f32,
     /// Share of spectral energy above 1.5 kHz; snaps are bright, thumps are not.
@@ -13,6 +14,7 @@ pub struct AudioTransient {
 }
 
 struct Event {
+    onset: Instant,
     start_hop: u64,
     peak: f32,
     high_ratio: f32,
@@ -57,19 +59,23 @@ impl TransientDetector {
         }
     }
 
-    pub fn push(&mut self, samples: &[f32]) -> Vec<AudioTransient> {
+    /// `captured_at` is the time of the first sample.
+    pub fn push(&mut self, samples: &[f32], captured_at: Instant) -> Vec<AudioTransient> {
+        // The first hop can begin with samples left over from the previous block.
+        let leftover = Duration::from_secs_f64(self.pending.len() as f64 / (self.hop * 100) as f64);
+        let start = captured_at.checked_sub(leftover).unwrap_or(captured_at);
         self.pending.extend_from_slice(samples);
         let mut found = Vec::new();
         let pending = std::mem::take(&mut self.pending);
         let mut hops = pending.chunks_exact(self.hop);
-        for hop in &mut hops {
-            found.extend(self.process(hop));
+        for (i, hop) in (&mut hops).enumerate() {
+            found.extend(self.process(hop, start + Duration::from_millis(10) * i as u32));
         }
         self.pending = hops.remainder().to_vec();
         found
     }
 
-    fn process(&mut self, hop: &[f32]) -> Option<AudioTransient> {
+    fn process(&mut self, hop: &[f32], time: Instant) -> Option<AudioTransient> {
         self.window.copy_within(self.hop.., 0);
         // One-pole high-pass near 80 Hz: microphones can carry a large, drifting DC offset.
         for (out, &x) in self.window[self.hop..].iter_mut().zip(hop) {
@@ -93,6 +99,7 @@ impl TransientDetector {
             None if loud && peak > MIN_PEAK => {
                 let high_ratio = self.high_ratio();
                 self.event = Some(Event {
+                    onset: time,
                     start_hop: index,
                     peak,
                     high_ratio,
@@ -118,8 +125,8 @@ impl TransientDetector {
             Some(_) => {
                 let event = self.event.take()?;
                 let hops = index - event.start_hop;
-                (hops <= MAX_HOPS && event.high_ratio >= MIN_HIGH_RATIO).then(|| AudioTransient {
-                    onset_sample: event.start_hop * self.hop as u64,
+                (hops <= MAX_HOPS && event.high_ratio >= MIN_HIGH_RATIO).then_some(AudioTransient {
+                    onset: event.onset,
                     peak: event.peak,
                     duration_ms: hops as f32 * 10.0,
                     high_ratio: event.high_ratio,
@@ -177,10 +184,13 @@ mod tests {
         (0..ms * RATE / 1000).map(move |i| (i as f32 / RATE as f32 * hz * std::f32::consts::TAU).sin() * level)
     }
 
-    /// Feeds uneven chunks, as a real callback would.
-    fn detect(track: &[f32]) -> Vec<AudioTransient> {
+    /// Feeds uneven blocks, as a real callback would. Returns onsets in milliseconds.
+    fn detect(track: &[f32]) -> Vec<(f32, AudioTransient)> {
         let mut d = TransientDetector::new(RATE as u32);
-        track.chunks(333).flat_map(|c| d.push(c)).collect()
+        let start = Instant::now();
+        let at = |samples: usize| start + Duration::from_secs_f64(samples as f64 / RATE as f64);
+        let found = track.chunks(333).enumerate().flat_map(|(i, c)| d.push(c, at(i * 333)));
+        found.map(|t| ((t.onset - start).as_secs_f32() * 1000.0, t)).collect()
     }
 
     #[test]
@@ -190,8 +200,8 @@ mod tests {
         add(&mut track, 2005, click(0.6));
         let found = detect(&track);
         assert_eq!(found.len(), 2, "{found:?}");
-        for (t, ms) in found.iter().zip([1000.0, 2005.0]) {
-            assert!((t.onset_sample as f32 / 48.0 - ms).abs() <= 10.0, "{t:?}");
+        for ((at, t), ms) in found.iter().zip([1000.0, 2005.0]) {
+            assert!((at - ms).abs() <= 10.0, "{t:?}");
             assert!(t.high_ratio > 0.4 && t.duration_ms <= 50.0 && !t.clipped);
         }
     }
@@ -219,7 +229,7 @@ mod tests {
         }
         let found = detect(&track);
         assert_eq!(found.len(), 1, "{found:?}");
-        assert!((found[0].onset_sample as f32 / 48.0 - 700.0).abs() <= 10.0);
+        assert!((found[0].0 - 700.0).abs() <= 10.0);
     }
 
     #[test]
@@ -227,6 +237,6 @@ mod tests {
         let mut track = noise(RATE * 2, 0.002, 1);
         add(&mut track, 1000, click(3.0));
         track.iter_mut().for_each(|s| *s = s.clamp(-1.0, 1.0));
-        assert!(detect(&track)[0].clipped);
+        assert!(detect(&track)[0].1.clipped);
     }
 }

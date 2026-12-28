@@ -4,7 +4,7 @@
 /// `stride` is the source row length in bytes. Returns `None` if `src` is too short.
 pub fn yuyv_to_rgba(src: &[u8], width: u32, height: u32, stride: usize) -> Option<Vec<u8>> {
     let (w, h) = (width as usize, height as usize);
-    if w % 2 != 0 || h == 0 || stride < w * 2 || src.len() < stride * (h - 1) + w * 2 {
+    if !w.is_multiple_of(2) || h == 0 || stride < w * 2 || src.len() < stride * (h - 1) + w * 2 {
         return None;
     }
     let mut out = vec![0u8; w * h * 4];
@@ -28,8 +28,14 @@ pub fn yuyv_to_rgba(src: &[u8], width: u32, height: u32, stride: usize) -> Optio
     Some(out)
 }
 
-/// Converts tightly packed RGBA with an even width into tightly packed YUYV.
-pub fn rgba_to_yuyv(rgba: &[u8], out: &mut Vec<u8>) {
+/// Converts tightly packed RGBA into tightly packed YUYV. Returns `false`, leaving
+/// `out` empty, if the width is odd or `rgba` is the wrong size: YUYV stores pixels in pairs.
+#[must_use]
+pub fn rgba_to_yuyv(rgba: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    if width == 0 || !width.is_multiple_of(2) || rgba.len() != width as usize * height as usize * 4 {
+        return false;
+    }
     out.resize(rgba.len() / 2, 0);
     for (s, d) in rgba
         .as_chunks::<8>()
@@ -46,6 +52,7 @@ pub fn rgba_to_yuyv(rgba: &[u8], out: &mut Vec<u8>) {
         d[2] = y(r1, g1, b1);
         d[3] = (((112 * r - 94 * g - 18 * b + 256) >> 9) + 128) as u8;
     }
+    true
 }
 
 #[cfg(test)]
@@ -64,7 +71,7 @@ mod tests {
         ] {
             let rgba = [c[0], c[1], c[2], 255].repeat(2);
             let mut yuyv = Vec::new();
-            rgba_to_yuyv(&rgba, &mut yuyv);
+            assert!(rgba_to_yuyv(&rgba, 2, 1, &mut yuyv));
             let back = yuyv_to_rgba(&yuyv, 2, 1, 4).unwrap();
             for i in 0..3 {
                 assert!((back[i] as i32 - c[i] as i32).abs() <= 4, "{c:?} -> {back:?}");
@@ -75,7 +82,7 @@ mod tests {
     #[test]
     fn black_and_white_use_limited_range() {
         let mut out = Vec::new();
-        rgba_to_yuyv(&[0, 0, 0, 255, 255, 255, 255, 255], &mut out);
+        assert!(rgba_to_yuyv(&[0, 0, 0, 255, 255, 255, 255, 255], 2, 1, &mut out));
         assert_eq!((out[0], out[2]), (16, 235));
     }
 
@@ -86,6 +93,14 @@ mod tests {
         let out = yuyv_to_rgba(&src, 2, 2, 6).unwrap();
         assert_eq!(out[..3], [0, 0, 0]);
         assert_eq!(out[8..11], [255, 255, 255]);
+    }
+
+    #[test]
+    fn odd_width_yuyv_is_refused() {
+        let mut out = vec![1];
+        assert!(!rgba_to_yuyv(&[0; 24], 3, 2, &mut out));
+        assert!(out.is_empty());
+        assert!(!rgba_to_yuyv(&[0; 20], 2, 2, &mut out));
     }
 
     #[test]

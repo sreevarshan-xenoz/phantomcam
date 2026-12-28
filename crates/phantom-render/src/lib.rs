@@ -251,7 +251,7 @@ mod tests {
         let rgba = (0..width * height)
             .flat_map(|i| [(i * 7) as u8, (i * 13) as u8, (i / 3) as u8, 255])
             .collect();
-        Frame::new(0, Instant::now(), width, height, rgba)
+        Frame::new(0, Instant::now(), width, height, rgba).unwrap()
     }
 
     // Needs a real GPU: `cargo test -- --ignored`.

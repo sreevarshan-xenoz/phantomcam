@@ -18,7 +18,7 @@ fn image(name: &str) -> Frame {
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     let rgba = decoder.decode().unwrap();
     let (w, h) = decoder.dimensions().unwrap();
-    Frame::new(1, std::time::Instant::now(), w as u32, h as u32, rgba)
+    Frame::new(1, std::time::Instant::now(), w as u32, h as u32, rgba).unwrap()
 }
 
 fn reference() -> Value {
@@ -95,7 +95,7 @@ fn segmentation_matches_upstream() {
 #[test]
 #[ignore = "needs tools/fetch-assets.sh"]
 fn blank_frame_has_no_hands() {
-    let frame = Frame::new(1, std::time::Instant::now(), 64, 48, vec![0; 64 * 48 * 4]);
+    let frame = Frame::new(1, std::time::Instant::now(), 64, 48, vec![0; 64 * 48 * 4]).unwrap();
     assert!(
         HandDetector::open(&root().join("models"))
             .unwrap()

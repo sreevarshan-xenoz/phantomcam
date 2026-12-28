@@ -4,18 +4,21 @@ use nokhwa::Camera;
 use nokhwa::utils::{
     ApiBackend, CameraFormat, CameraIndex, CameraInfo, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
 };
-use phantom_core::{Frame, Mailbox, color};
+use phantom_core::{BadFrame, Frame, Mailbox, color};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
-/// Name our own virtual camera registers under; never accepted as an input.
-pub const VIRTUAL_CAMERA_NAME: &str = "PhantomCam";
+/// Whether a device is a virtual camera, which could be our own output looping back.
+/// The driver identifies these on Linux whatever they are named; elsewhere only the name can.
+fn is_virtual(info: &CameraInfo) -> bool {
+    info.description() == "v4l2 loopback" || info.human_name().contains("PhantomCam")
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
@@ -23,12 +26,16 @@ pub enum CaptureError {
     Camera(#[from] nokhwa::NokhwaError),
     #[error("camera {0} not found")]
     NotFound(u32),
-    #[error("camera {0} is PhantomCam's own output; using it would loop")]
+    #[error("camera {0} is a virtual camera; using it could loop our own output back in")]
     Feedback(u32),
     #[error("bad {format} frame: {reason}")]
     Decode { format: FrameFormat, reason: String },
+    #[error(transparent)]
+    BadFrame(#[from] BadFrame),
     #[error("camera thread stopped unexpectedly")]
     ThreadDied,
+    #[error("the camera driver is not responding")]
+    Stalled,
 }
 
 pub trait CaptureSource {
@@ -65,7 +72,7 @@ impl CameraSource {
             .into_iter()
             .find(|d| d.index().as_index().is_ok_and(|i| i == index))
             .ok_or(CaptureError::NotFound(index))?;
-        if info.human_name().contains(VIRTUAL_CAMERA_NAME) {
+        if is_virtual(&info) {
             return Err(CaptureError::Feedback(index));
         }
         let wanted = CameraFormat::new(Resolution::new(width, height), FrameFormat::MJPEG, fps);
@@ -91,12 +98,12 @@ impl CaptureSource for CameraSource {
     }
 
     fn next_frame(&mut self) -> Result<Frame, CaptureError> {
-        let raw = self.camera.frame_raw()?;
-        let captured_at = Instant::now();
+        let raw = self.camera.frame()?;
+        let captured_at = capture_time(raw.capture_timestamp());
         let (width, height) = (self.format.width(), self.format.height());
-        let rgba = decode(self.format.format(), &raw, width, height)?;
+        let rgba = decode(self.format.format(), raw.buffer(), width, height)?;
         self.next_id += 1;
-        Ok(Frame::new(self.next_id, captured_at, width, height, rgba))
+        Ok(Frame::new(self.next_id, captured_at, width, height, rgba)?)
     }
 }
 
@@ -104,6 +111,17 @@ impl Drop for CameraSource {
     fn drop(&mut self) {
         let _ = self.camera.stop_stream();
     }
+}
+
+/// Converts the driver's wall-clock capture time to the monotonic clock shared with audio.
+/// Falls back to now if there is no timestamp or it is implausible.
+fn capture_time(timestamp: Option<Duration>) -> Instant {
+    let now = Instant::now();
+    let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+    let age = wall.zip(timestamp).and_then(|(wall, t)| wall.checked_sub(t));
+    age.filter(|age| *age < Duration::from_secs(1))
+        .and_then(|age| now.checked_sub(age))
+        .unwrap_or(now)
 }
 
 fn decode(format: FrameFormat, raw: &[u8], width: u32, height: u32) -> Result<Vec<u8>, CaptureError> {
@@ -119,8 +137,12 @@ fn decode(format: FrameFormat, raw: &[u8], width: u32, height: u32) -> Result<Ve
             }
             Ok(pixels)
         }
-        FrameFormat::YUYV => color::yuyv_to_rgba(raw, width, height, width as usize * 2)
-            .ok_or_else(|| bad(format!("{} bytes for {width}x{height}", raw.len()))),
+        // Drivers may pad rows, which shows up as an exact number of longer rows.
+        FrameFormat::YUYV if raw.len().is_multiple_of(height as usize) => {
+            color::yuyv_to_rgba(raw, width, height, raw.len() / height as usize)
+                .ok_or_else(|| bad(format!("{} bytes for {width}x{height}", raw.len())))
+        }
+        FrameFormat::YUYV => Err(bad(format!("{} bytes for {width}x{height}", raw.len()))),
         _ => Err(bad("unsupported format".into())),
     }
 }
@@ -162,12 +184,14 @@ impl CaptureSource for SyntheticSource {
         let rgba = (0..h)
             .flat_map(|y| (0..w).flat_map(move |x| [(x + shift) as u8, y as u8, 128, 255]))
             .collect();
-        Ok(Frame::new(self.next_id, Instant::now(), w, h, rgba))
+        Ok(Frame::new(self.next_id, Instant::now(), w, h, rgba)?)
     }
 }
 
 /// Runs a source on its own thread, keeping only the newest frame.
-/// Dropping it stops the thread and releases the device.
+/// Dropping it stops the thread and releases the device. A thread stuck inside a
+/// driver call is abandoned after a short wait, so stopping never hangs; the
+/// device is then released when the call returns or the process exits.
 pub struct CaptureThread {
     pub frames: Arc<Mailbox<Frame>>,
     pub description: String,
@@ -195,7 +219,9 @@ impl CaptureThread {
                             bad_in_a_row = 0;
                             out.put(frame);
                         }
-                        Err(CaptureError::Decode { .. }) if bad_in_a_row < 10 => bad_in_a_row += 1,
+                        Err(CaptureError::Decode { .. } | CaptureError::BadFrame(_)) if bad_in_a_row < 10 => {
+                            bad_in_a_row += 1
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -204,14 +230,18 @@ impl CaptureThread {
             out.close();
             result
         });
-        match rx.recv() {
+        match rx.recv_timeout(OPEN_TIMEOUT) {
             Ok((description, size)) => Ok(Self {
                 frames,
                 description,
                 size,
                 thread: Some(thread),
             }),
-            Err(_) => Err(join(thread).err().unwrap_or(CaptureError::ThreadDied)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                frames.close();
+                Err(CaptureError::Stalled)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(join(thread).err().unwrap_or(CaptureError::ThreadDied)),
         }
     }
 
@@ -222,7 +252,17 @@ impl CaptureThread {
     }
 }
 
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
 fn join(thread: JoinHandle<Result<(), CaptureError>>) -> Result<(), CaptureError> {
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while !thread.is_finished() {
+        if Instant::now() > deadline {
+            return Err(CaptureError::Stalled);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     thread.join().unwrap_or(Err(CaptureError::ThreadDied))
 }
 
@@ -230,7 +270,7 @@ impl Drop for CaptureThread {
     fn drop(&mut self) {
         self.frames.close();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let _ = join(thread);
         }
     }
 }
@@ -257,6 +297,55 @@ mod tests {
             last = Some((f.id, f.captured_at));
         }
         capture.stop().unwrap();
+    }
+
+    #[test]
+    fn stopping_a_stalled_camera_does_not_hang() {
+        struct Stuck;
+        impl CaptureSource for Stuck {
+            fn describe(&self) -> String {
+                "stuck".into()
+            }
+            fn size(&self) -> (u32, u32) {
+                (2, 2)
+            }
+            fn next_frame(&mut self) -> Result<Frame, CaptureError> {
+                std::thread::sleep(Duration::from_secs(3600));
+                Err(CaptureError::ThreadDied)
+            }
+        }
+        let start = Instant::now();
+        let capture = CaptureThread::start(|| Ok(Stuck)).unwrap();
+        assert!(matches!(capture.stop(), Err(CaptureError::Stalled)));
+        drop(CaptureThread::start(|| Ok(Stuck)).unwrap());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn virtual_cameras_are_recognised_by_driver_not_just_name() {
+        let camera = |name, driver| CameraInfo::new(name, driver, "", CameraIndex::Index(0));
+        assert!(is_virtual(&camera("Integrated Webcam", "v4l2 loopback")));
+        assert!(is_virtual(&camera("PhantomCam", "")));
+        assert!(!is_virtual(&camera("Integrated Webcam", "uvcvideo")));
+    }
+
+    #[test]
+    fn capture_time_uses_the_driver_clock_when_plausible() {
+        let wall = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let age = capture_time(Some(wall() - Duration::from_millis(40)))
+            .elapsed()
+            .as_millis();
+        assert!((40..60).contains(&age), "{age}");
+        for bad in [None, Some(Duration::ZERO), Some(wall() + Duration::from_secs(9))] {
+            assert!(capture_time(bad).elapsed() < Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn padded_yuyv_rows_decode_and_uneven_ones_do_not() {
+        // 2x2 pixels in 6-byte rows: 4 bytes of video, 2 of padding.
+        assert_eq!(decode(FrameFormat::YUYV, &[128; 12], 2, 2).unwrap().len(), 16);
+        assert!(decode(FrameFormat::YUYV, &[128; 11], 2, 2).is_err());
     }
 
     #[test]
