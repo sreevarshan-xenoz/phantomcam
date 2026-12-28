@@ -3,7 +3,7 @@
 use crate::{Model, VisionError, sample};
 use phantom_core::Frame;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A detected palm, in frame pixels.
 #[derive(Clone, Debug)]
@@ -202,6 +202,53 @@ impl HandLandmarker {
             confidence,
             right: outputs[2][0],
         }))
+    }
+}
+
+/// Follows one hand. The slower palm search runs only while there is none to follow.
+pub struct HandTracker {
+    detector: HandDetector,
+    landmarker: HandLandmarker,
+    last: Option<HandObservation>,
+    searched: Option<Instant>,
+}
+
+/// Pause between palm searches while no hand is in view, to save power.
+const SEARCH_INTERVAL: Duration = Duration::from_millis(60);
+/// Landmarks that correspond to the seven points of a detected palm.
+const PALM_POINTS: [usize; 7] = [0, 5, 9, 13, 17, 1, 2];
+
+impl HandTracker {
+    pub fn open(models: &Path) -> Result<Self, VisionError> {
+        Ok(Self {
+            detector: HandDetector::open(models)?,
+            landmarker: HandLandmarker::open(models)?,
+            last: None,
+            searched: None,
+        })
+    }
+
+    pub fn update(&mut self, frame: &Frame) -> Result<Option<HandObservation>, VisionError> {
+        if let Some(last) = self.last.take() {
+            let palm = Palm {
+                bbox: [0.0; 4],
+                landmarks: PALM_POINTS.map(|i| last.landmarks[i]),
+                score: 1.0,
+            };
+            self.last = self.landmarker.run(frame, &palm)?;
+            // A lost hand is searched for at once.
+            self.searched = None;
+        }
+        let due = self
+            .searched
+            .is_none_or(|t| frame.captured_at.saturating_duration_since(t) >= SEARCH_INTERVAL);
+        if self.last.is_none() && due {
+            self.searched = Some(frame.captured_at);
+            if let Some(palm) = self.detector.run(frame)?.first() {
+                self.last = self.landmarker.run(frame, palm)?;
+            }
+        }
+        Ok(self.last.clone())
     }
 }
 

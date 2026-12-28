@@ -2,7 +2,7 @@
 //! Needs the files from tools/fetch-assets.sh: `cargo test -- --ignored`.
 
 use phantom_core::Frame;
-use phantom_vision::{HandDetector, HandLandmarker, PersonSegmenter};
+use phantom_vision::{HandDetector, HandLandmarker, HandTracker, PersonSegmenter};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use zune_jpeg::JpegDecoder;
@@ -103,4 +103,21 @@ fn blank_frame_has_no_hands() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+#[ignore = "needs tools/fetch-assets.sh"]
+fn following_a_hand_agrees_with_finding_it() {
+    let mut frame = image("pointing_up.jpg");
+    let mut tracker = HandTracker::open(&root().join("models")).unwrap();
+    let found = tracker.update(&frame).unwrap().unwrap();
+    for _ in 0..10 {
+        let followed = tracker.update(&frame).unwrap().unwrap();
+        for (a, b) in found.landmarks.iter().zip(followed.landmarks) {
+            // The hand is about 200 px tall in this image.
+            assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 12.0, "{a:?} {b:?}");
+        }
+    }
+    frame.rgba.fill(0);
+    assert!(tracker.update(&frame).unwrap().is_none());
 }

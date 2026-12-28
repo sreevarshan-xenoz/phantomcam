@@ -7,7 +7,7 @@ mod sample;
 mod segment;
 
 pub use background::{Calibration, CalibrationError, Room, RoomMatch, expand};
-pub use hands::{HandDetector, HandLandmarker, HandObservation, Palm};
+pub use hands::{HandDetector, HandLandmarker, HandObservation, HandTracker, Palm};
 pub use manifest::{Manifest, ModelInfo};
 pub use segment::PersonSegmenter;
 
