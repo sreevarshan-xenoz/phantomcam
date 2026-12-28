@@ -30,3 +30,7 @@ target/release/phantomcam preview
 cargo test --workspace                        # no hardware or downloads needed
 cargo test --workspace -- --include-ignored   # also needs a GPU and the fetched assets
 ```
+
+## License
+
+AGPL-3.0-only; see [LICENSE](LICENSE). The models are downloaded separately and are Apache-2.0.
