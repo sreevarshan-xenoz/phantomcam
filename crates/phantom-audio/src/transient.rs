@@ -16,6 +16,7 @@ struct Event {
     start_hop: u64,
     peak: f32,
     high_ratio: f32,
+    clipped: bool,
 }
 
 /// Finds short, bright, sudden sounds: 20 ms windows every 10 ms, compared
@@ -26,6 +27,8 @@ pub struct TransientDetector {
     pending: Vec<f32>,
     hops: u64,
     noise_floor: f32,
+    /// Previous input and output of the DC filter.
+    dc: (f32, f32),
     event: Option<Event>,
     fft: Arc<dyn Fft<f32>>,
     high_bin: usize,
@@ -46,6 +49,7 @@ impl TransientDetector {
             pending: Vec::new(),
             hops: 0,
             noise_floor: 0.0,
+            dc: (0.0, 0.0),
             event: None,
             fft: FftPlanner::new().plan_fft_forward(hop * 2),
             // Bins are 50 Hz apart because the window is 20 ms.
@@ -67,7 +71,13 @@ impl TransientDetector {
 
     fn process(&mut self, hop: &[f32]) -> Option<AudioTransient> {
         self.window.copy_within(self.hop.., 0);
-        self.window[self.hop..].copy_from_slice(hop);
+        // One-pole high-pass near 80 Hz: microphones can carry a large, drifting DC offset.
+        for (out, &x) in self.window[self.hop..].iter_mut().zip(hop) {
+            self.dc = (x, x - self.dc.0 + 0.99 * self.dc.1);
+            *out = self.dc.1;
+        }
+        let clipped = hop.iter().any(|s| s.abs() >= 0.999);
+        let hop = &self.window[self.hop..];
         let index = self.hops;
         self.hops += 1;
         let rms = (hop.iter().map(|s| s * s).sum::<f32>() / hop.len() as f32).sqrt();
@@ -86,6 +96,7 @@ impl TransientDetector {
                     start_hop: index,
                     peak,
                     high_ratio,
+                    clipped,
                 });
                 None
             }
@@ -97,6 +108,7 @@ impl TransientDetector {
             }
             Some(event) if loud => {
                 event.peak = event.peak.max(peak);
+                event.clipped |= clipped;
                 if index - event.start_hop > MAX_HOPS {
                     // Sustained sound: adapt so steady noise stops counting as loud.
                     self.noise_floor += (rms - self.noise_floor) * 0.02;
@@ -111,7 +123,7 @@ impl TransientDetector {
                     peak: event.peak,
                     duration_ms: hops as f32 * 10.0,
                     high_ratio: event.high_ratio,
-                    clipped: event.peak >= 0.999,
+                    clipped: event.clipped,
                 })
             }
         }
@@ -194,6 +206,20 @@ mod tests {
         let mut whistle = noise(RATE * 3, 0.002, 1);
         add(&mut whistle, 1000, tone(3000.0, 800, 0.5));
         assert!(detect(&whistle).is_empty());
+    }
+
+    /// Seen on a real laptop: the input starts at -1.0 and takes over a second to settle.
+    #[test]
+    fn hears_a_click_while_the_dc_offset_settles() {
+        let mut track = noise(RATE * 3, 0.002, 1);
+        add(&mut track, 700, click(0.4));
+        for (i, s) in track.iter_mut().enumerate() {
+            let t = i as f32 / RATE as f32;
+            *s = (*s - (-(t - 0.4).max(0.0) / 0.16).exp()).clamp(-1.0, 1.0);
+        }
+        let found = detect(&track);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].onset_sample as f32 / 48.0 - 700.0).abs() <= 10.0);
     }
 
     #[test]
